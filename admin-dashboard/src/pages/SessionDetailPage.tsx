@@ -1,0 +1,176 @@
+import { useEffect, useState } from "react";
+import { Link, useParams } from "react-router-dom";
+import {
+  CartesianGrid,
+  Legend,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import { getSessionDetail } from "../api/endpoints";
+import type { SessionDetail } from "../api/types";
+
+function fmtDate(s: string | null) {
+  return s ? new Date(s).toLocaleString() : "—";
+}
+
+function fmtDuration(seconds: number) {
+  const total = Math.max(0, Math.round(seconds));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}h ${m}m ${s}s`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+export function SessionDetailPage() {
+  const { deviceId = "", sessionId = "" } = useParams();
+  const id = decodeURIComponent(deviceId);
+  const sid = decodeURIComponent(sessionId);
+  const [session, setSession] = useState<SessionDetail | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const load = async () => {
+    setLoading(true);
+    setErr(null);
+    try {
+      const data = await getSessionDetail(id, sid);
+      setSession(data);
+    } catch (e: any) {
+      setErr(e?.message || "Failed to load session report");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+  }, [id, sid]);
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <div>
+          <p className="muted small">
+            <Link to="/devices">Devices</Link> /{" "}
+            <Link to={`/devices/${encodeURIComponent(id)}`}>{session?.device_name || id}</Link> / session report
+          </p>
+          <h2>Session Energy Report</h2>
+          <p className="muted small mono">{sid}</p>
+        </div>
+        <div className="row">
+          <button onClick={load}>Refresh</button>
+        </div>
+      </div>
+
+      {err && <div className="card error">Error: {err}</div>}
+      {loading && <div className="card">Loading...</div>}
+
+      {!loading && session && (
+        <>
+          <div className="grid2">
+            <div className="card stat">
+              <div className="label">Session window</div>
+              <div className="value small">
+                {fmtDate(session.started_at)} → {fmtDate(session.ended_at)}
+              </div>
+              <div className="muted small">Duration: {fmtDuration(session.duration_seconds)} ({session.sample_count} samples)</div>
+            </div>
+            <div className="card stat">
+              <div className="label">CPU package energy</div>
+              <div className="value">{session.total_energy_joules.toFixed(2)} J</div>
+              <div className="muted small">{session.total_energy_kwh.toFixed(6)} kWh (RAPL only)</div>
+            </div>
+            <div className="card stat">
+              <div className="label">Power (avg / peak)</div>
+              <div className="value">
+                {session.avg_power_watts.toFixed(2)} W <span className="muted small">/ {session.peak_power_watts.toFixed(2)} W</span>
+              </div>
+            </div>
+            <div className="card stat">
+              <div className="label">Estimated operational CO₂e</div>
+              <div className="value">{session.total_co2e_grams.toFixed(4)} g</div>
+            </div>
+          </div>
+
+          <div className="card">
+            <h3>CPU package power during session (W)</h3>
+            <p className="muted small">RAPL CPU package metrics only. Not whole-system wall power.</p>
+            <div style={{ width: "100%", height: 280 }}>
+              {session.measurements.length === 0 ? (
+                <div className="muted">No measurements in this session.</div>
+              ) : (
+                <ResponsiveContainer>
+                  <LineChart data={session.measurements}>
+                    <CartesianGrid strokeDasharray="3 3" />
+                    <XAxis dataKey="timestamp" tickFormatter={(v) => new Date(v).toLocaleTimeString()} minTickGap={30} />
+                    <YAxis />
+                    <Tooltip labelFormatter={(v) => new Date(String(v)).toLocaleString()} />
+                    <Legend />
+                    <Line type="monotone" dataKey="power_watts" name="Power (W)" dot={false} stroke="#2f7d4f" />
+                  </LineChart>
+                </ResponsiveContainer>
+              )}
+            </div>
+          </div>
+
+          <div className="card">
+            <h3>Interval energy during session (J)</h3>
+            <div style={{ width: "100%", height: 260 }}>
+              {session.measurements.length === 0 ? (
+                <div className="muted">No measurements in this session.</div>
+              ) : (
+                <ResponsiveContainer>
+                  <LineChart data={session.measurements}>
+                    <CartesianGrid strokeDasharray="3 3" />
+                    <XAxis dataKey="timestamp" tickFormatter={(v) => new Date(v).toLocaleTimeString()} minTickGap={30} />
+                    <YAxis />
+                    <Tooltip labelFormatter={(v) => new Date(String(v)).toLocaleString()} />
+                    <Legend />
+                    <Line type="monotone" dataKey="energy_joules" name="Energy (J)" dot={false} stroke="#1f6feb" />
+                  </LineChart>
+                </ResponsiveContainer>
+              )}
+            </div>
+          </div>
+
+          <div className="card">
+            <h3>Session measurements ({session.measurements.length})</h3>
+            <table>
+              <thead>
+                <tr>
+                  <th>Client timestamp</th>
+                  <th>Interval (s)</th>
+                  <th>CPU package J</th>
+                  <th>Watts</th>
+                  <th>CO₂e (g)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {session.measurements.map((r) => (
+                  <tr key={r.id}>
+                    <td className="small">{fmtDate(r.timestamp)}</td>
+                    <td className="small">{r.interval_seconds.toFixed(2)}</td>
+                    <td>{r.energy_joules.toFixed(3)}</td>
+                    <td>{r.power_watts.toFixed(2)}</td>
+                    <td>{(r.carbon_emissions * 1000).toFixed(6)}</td>
+                  </tr>
+                ))}
+                {session.measurements.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="muted">No measurements.</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
