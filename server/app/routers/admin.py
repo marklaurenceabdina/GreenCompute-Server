@@ -1,12 +1,17 @@
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+import asyncio
+from queue import Empty
+
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..db import SessionLocal
+from ..event_hub import subscribe, unsubscribe
 from ..models import Device, Measurement
 from ..schemas import (
     DeviceCreate, DeviceOut, MeasurementOut, MeasurementPage, SessionDetailOut, SessionOut, SummaryOut, TimeseriesPoint
@@ -26,6 +31,42 @@ def get_db():
 def require_admin(x_api_key: str | None = Header(default=None)):
     if not x_api_key or x_api_key != settings.admin_api_key:
         raise HTTPException(status_code=401, detail="Invalid admin key")
+
+
+async def admin_event_stream():
+    subscriber = subscribe()
+    try:
+        yield ": connected\n\n"
+        while True:
+            try:
+                message = await asyncio.to_thread(
+                    subscriber.get,
+                    True,
+                    15,
+                )
+                yield (
+                    "event: measurements_updated\n"
+                    f"data: {message}\n\n"
+                )
+            except Empty:
+                yield ": keep-alive\n\n"
+    finally:
+        unsubscribe(subscriber)
+
+
+@router.get("/events")
+async def stream_admin_events(
+    _: None = Depends(require_admin),
+):
+    return StreamingResponse(
+        admin_event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 OFFLINE_AFTER_SECONDS = 300

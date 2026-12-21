@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend } from "recharts";
 import { getDevices, getMeasurements, getSessions, getTimeseries } from "../api/endpoints";
+import { connectAdminEvents, type LiveStatus } from "../api/events";
 import type { Device, Measurement, SessionSummary, TimeseriesPoint } from "../api/types";
 
 function fmtDate(s: string | null) { return s ? new Date(s).toLocaleString() : "—"; }
@@ -27,9 +28,14 @@ export function DeviceDetailPage() {
   const [err, setErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [bucket, setBucket] = useState("hour");
+  const [liveStatus, setLiveStatus] = useState<LiveStatus>("disconnected");
+  const refreshing = useRef(false);
 
-  const load = async (_reset = true) => {
-    setLoading(true); setErr(null);
+  const load = useCallback(async (showLoading = false) => {
+    if (refreshing.current) return;
+    refreshing.current = true;
+    if (showLoading) setLoading(true);
+    setErr(null);
     try {
       const [devs, ts, sess, page] = await Promise.all([
         getDevices(),
@@ -37,16 +43,27 @@ export function DeviceDetailPage() {
         getSessions({ device_id: id, limit: 100 }),
         getMeasurements({ device_id: id, limit: 50 }),
       ]);
-      setDevice(Array.isArray(devs) ? devs.find(d => d.device_id === id) || null : null);
+      setDevice(Array.isArray(devs) ? devs.find((d) => d.device_id === id) || null : null);
       setSeries(Array.isArray(ts) ? ts : []);
       setSessions(Array.isArray(sess) ? sess : []);
       setRows(Array.isArray(page?.items) ? page.items : []);
       setCursor(page.next_before_timestamp && page.next_before_id ? { before_timestamp: page.next_before_timestamp, before_id: page.next_before_id } : null);
-    } catch (e: any) { setErr(e?.message || "Failed to load"); }
-    finally { setLoading(false); }
-  };
+    } catch (e: any) {
+      setErr(e?.message || "Failed to load");
+    } finally {
+      refreshing.current = false;
+      setLoading(false);
+    }
+  }, [id, bucket]);
 
-  useEffect(() => { void load(true); }, [id, bucket]);
+  useEffect(() => {
+    void load(true);
+    const disconnect = connectAdminEvents(
+      () => void load(false),
+      setLiveStatus,
+    );
+    return disconnect;
+  }, [load]);
 
   const loadMore = async () => {
     if (!cursor) return;
@@ -71,7 +88,10 @@ export function DeviceDetailPage() {
             <option value="hour">Hour</option>
             <option value="day">Day</option>
           </select>
-          <button onClick={() => load(true)}>Refresh</button>
+          <span className={"pill " + (liveStatus === "connected" ? "ok" : "idle")}>
+            {liveStatus === "connected" ? "Live" : liveStatus === "reconnecting" ? "Reconnecting..." : "Disconnected"}
+          </span>
+          <button onClick={() => void load(true)}>Refresh</button>
         </div>
       </div>
 

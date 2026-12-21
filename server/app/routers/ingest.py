@@ -5,6 +5,8 @@ from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from ..event_hub import publish_measurements_updated
+
 from ..db import SessionLocal
 from ..models import Device, Measurement
 from ..schemas import IngestRequest, IngestResponse
@@ -120,6 +122,11 @@ def ingest(payload: IngestRequest, authorization: str | None = Header(default=No
 
     device.last_seen_at = db.execute(select(func.now())).scalar_one()
     db.commit()
+    if inserted > 0:
+        publish_measurements_updated({
+            "device_id": payload.device_id,
+            "inserted": inserted,
+        })
     return IngestResponse(
         ok=True,
         accepted_record_uuids=accepted,

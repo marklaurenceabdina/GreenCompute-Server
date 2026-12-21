@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { getDevices, getSummary } from "../api/endpoints";
+import { connectAdminEvents, type LiveStatus } from "../api/events";
 import type { Device, Summary } from "../api/types";
 
 function fmtJ(j: number) {
@@ -15,19 +16,42 @@ export function OverviewPage() {
   const [devices, setDevices] = useState<Device[]>([]);
   const [err, setErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [liveStatus, setLiveStatus] = useState<LiveStatus>("disconnected");
+  const refreshing = useRef(false);
 
-  const load = async () => {
-    setLoading(true); setErr(null);
+  const load = useCallback(async (showLoading = false) => {
+    if (refreshing.current) return;
+
+    refreshing.current = true;
+
+    if (showLoading) setLoading(true);
+    setErr(null);
+
     try {
       const [s, d] = await Promise.all([getSummary(), getDevices()]);
-      setSummary(s); setDevices(d);
-    } catch (e: any) { setErr(e?.message || "Failed to load"); }
-    finally { setLoading(false); }
-  };
-  useEffect(() => { void load(); }, []);
+      setSummary(s);
+      setDevices(d);
+    } catch (e: any) {
+      setErr(e?.message || "Failed to load");
+    } finally {
+      refreshing.current = false;
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load(true);
+
+    const disconnect = connectAdminEvents(
+      () => void load(false),
+      setLiveStatus,
+    );
+
+    return disconnect;
+  }, [load]);
 
   if (loading) return <div className="card">Loading...</div>;
-  if (err) return <div className="card error">Error: {err} <button onClick={load}>Retry</button></div>;
+  if (err) return <div className="card error">Error: {err} <button onClick={() => void load(true)}>Retry</button></div>;
   if (!summary) return null;
 
   return (
@@ -37,7 +61,16 @@ export function OverviewPage() {
           <h2>Overview</h2>
           <p className="muted">Centralized CPU package energy measurements from registered GreenCompute clients.</p>
         </div>
-        <button onClick={load}>Refresh</button>
+        <div className="row-between">
+          <span className={"pill " + (liveStatus === "connected" ? "ok" : "idle")}>
+            {liveStatus === "connected"
+              ? "Live"
+              : liveStatus === "reconnecting"
+                ? "Reconnecting..."
+                : "Disconnected"}
+          </span>
+          <button onClick={() => void load(true)}>Refresh</button>
+        </div>
       </div>
 
       <div className="grid4">

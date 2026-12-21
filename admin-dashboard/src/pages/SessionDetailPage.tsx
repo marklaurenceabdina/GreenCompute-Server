@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
   CartesianGrid,
@@ -11,6 +11,7 @@ import {
   YAxis,
 } from "recharts";
 import { getSessionDetail } from "../api/endpoints";
+import { connectAdminEvents, type LiveStatus } from "../api/events";
 import type { SessionDetail } from "../api/types";
 
 function fmtDate(s: string | null) {
@@ -34,9 +35,13 @@ export function SessionDetailPage() {
   const [session, setSession] = useState<SessionDetail | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [liveStatus, setLiveStatus] = useState<LiveStatus>("disconnected");
+  const refreshing = useRef(false);
 
-  const load = async () => {
-    setLoading(true);
+  const load = useCallback(async (showLoading = false) => {
+    if (refreshing.current) return;
+    refreshing.current = true;
+    if (showLoading) setLoading(true);
     setErr(null);
     try {
       const data = await getSessionDetail(id, sid);
@@ -44,13 +49,19 @@ export function SessionDetailPage() {
     } catch (e: any) {
       setErr(e?.message || "Failed to load session report");
     } finally {
+      refreshing.current = false;
       setLoading(false);
     }
-  };
+  }, [id, sid]);
 
   useEffect(() => {
-    void load();
-  }, [id, sid]);
+    void load(true);
+    const disconnect = connectAdminEvents(
+      () => void load(false),
+      setLiveStatus,
+    );
+    return disconnect;
+  }, [load]);
 
   return (
     <div className="page">
@@ -64,7 +75,10 @@ export function SessionDetailPage() {
           <p className="muted small mono">{sid}</p>
         </div>
         <div className="row">
-          <button onClick={load}>Refresh</button>
+          <span className={"pill " + (liveStatus === "connected" ? "ok" : "idle")}>
+            {liveStatus === "connected" ? "Live" : liveStatus === "reconnecting" ? "Reconnecting..." : "Disconnected"}
+          </span>
+          <button onClick={() => void load(true)}>Refresh</button>
         </div>
       </div>
 
