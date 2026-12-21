@@ -25,7 +25,18 @@ def _ensure_session_id_column() -> None:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_measurements_session_id ON measurements (session_id)"))
 
 
+def _ensure_device_metadata_updated_at_column() -> None:
+    insp = inspect(engine)
+    if "devices" not in insp.get_table_names():
+        return
+    cols = {c["name"] for c in insp.get_columns("devices")}
+    if "metadata_updated_at" not in cols:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE devices ADD COLUMN metadata_updated_at TIMESTAMPTZ"))
+
+
 _ensure_session_id_column()
+_ensure_device_metadata_updated_at_column()
 
 app = FastAPI(title="GreenCompute Central Server", version="0.1.0")
 app.add_middleware(

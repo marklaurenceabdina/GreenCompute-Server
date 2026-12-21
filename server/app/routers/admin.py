@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
@@ -105,13 +105,18 @@ def list_devices(_: None = Depends(require_admin), db: Session = Depends(get_db)
 def summary(_: None = Depends(require_admin), db: Session = Depends(get_db)):
     total = db.execute(select(func.count(Measurement.id))).scalar_one()
     devices_registered = db.execute(select(func.count(Device.id))).scalar_one()
-    devices_reporting = db.execute(select(func.count(func.distinct(Measurement.device_id)))).scalar_one()
-    devices_active_reporting = db.execute(
-        select(func.count(func.distinct(Measurement.device_id)))
-        .select_from(Measurement)
-        .join(Device, Device.device_id == Measurement.device_id)
-        .where(Device.active.is_(True))
-    ).scalar_one()
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=OFFLINE_AFTER_SECONDS)
+    device_rows = db.execute(select(Device.active, Device.last_seen_at)).all()
+    devices_reporting = 0
+    devices_active_reporting = 0
+    for active, last_seen in device_rows:
+        if last_seen is None:
+            continue
+        ref = last_seen if last_seen.tzinfo is not None else last_seen.replace(tzinfo=timezone.utc)
+        if ref >= cutoff:
+            devices_reporting += 1
+            if active:
+                devices_active_reporting += 1
     energy_j = float(db.execute(select(func.coalesce(func.sum(Measurement.energy_joules), 0.0))).scalar_one() or 0.0)
     co2_g = float(db.execute(select(func.coalesce(func.sum(Measurement.carbon_emissions), 0.0))).scalar_one() or 0.0) * 1000.0
     first_ts = db.execute(select(func.min(Measurement.timestamp))).scalar_one()
@@ -126,7 +131,7 @@ def summary(_: None = Depends(require_admin), db: Session = Depends(get_db)):
         total_estimated_operational_co2e_grams=co2_g,
         first_measurement_at=first_ts,
         latest_measurement_at=latest_ts,
-        metric_note="Values represent CPU package energy measured via Intel RAPL (Scaphandre). Not whole-system wall power.",
+        metric_note="Values represent CPU package energy measured via RAPL (Scaphandre). Not whole-system wall power.",
     )
 
 
@@ -216,9 +221,10 @@ def list_sessions(
     _: None = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
+    session_key = func.coalesce(func.nullif(Measurement.session_id, ""), "legacy").label("session_id")
     q = (
         select(
-            Measurement.session_id.label("session_id"),
+            session_key,
             Measurement.device_id.label("device_id"),
             func.max(Measurement.device_name).label("device_name"),
             func.min(Measurement.timestamp).label("started_at"),
@@ -230,8 +236,7 @@ def list_sessions(
             func.coalesce(func.max(Measurement.power_watts), 0.0).label("peak_power_watts"),
             func.coalesce(func.sum(Measurement.carbon_emissions), 0.0).label("total_co2e_kg"),
         )
-        .where(Measurement.session_id != "")
-        .group_by(Measurement.device_id, Measurement.session_id)
+        .group_by(Measurement.device_id, session_key)
         .order_by(desc(func.max(Measurement.timestamp)))
         .limit(limit)
     )
@@ -267,18 +272,12 @@ def session_detail(
     _: None = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    rows = (
-        db.execute(
-            select(Measurement)
-            .where(
-                Measurement.device_id == device_id,
-                Measurement.session_id == session_id,
-            )
-            .order_by(Measurement.timestamp.asc(), Measurement.id.asc())
-        )
-        .scalars()
-        .all()
-    )
+    q = select(Measurement).where(Measurement.device_id == device_id)
+    if session_id == "legacy":
+        q = q.where((Measurement.session_id == "") | (Measurement.session_id.is_(None)))
+    else:
+        q = q.where(Measurement.session_id == session_id)
+    rows = db.execute(q.order_by(Measurement.timestamp.asc(), Measurement.id.asc())).scalars().all()
     if not rows:
         raise HTTPException(status_code=404, detail="Session not found")
     total_j = sum(r.energy_joules for r in rows)

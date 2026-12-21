@@ -1,3 +1,5 @@
+from datetime import timezone
+
 from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError
@@ -82,6 +84,7 @@ def ingest(payload: IngestRequest, authorization: str | None = Header(default=No
             existing.add(rec.record_uuid)
         except IntegrityError:
             # race/duplicate: acknowledge idempotently if row exists
+            db.expunge(m)
             exists = db.execute(
                 select(Measurement.record_uuid).where(
                     Measurement.device_id == rec.device_id,
@@ -96,12 +99,24 @@ def ingest(payload: IngestRequest, authorization: str | None = Header(default=No
                 raise
 
     # Refresh device metadata from latest payload record (non-empty only; preserves existing values).
+    # Guard with timestamp to avoid stale/out-of-order payloads overwriting newer metadata.
     if payload.records:
         latest = max(payload.records, key=lambda r: (r.timestamp, r.record_uuid))
-        for field in ("device_name", "pc_group", "department", "location"):
-            value = (getattr(latest, field) or "").strip()
-            if value:
-                setattr(device, field, value)
+        incoming_ts = latest.timestamp
+        current_ts = device.metadata_updated_at
+        if incoming_ts.tzinfo is None:
+            incoming_ts = incoming_ts.replace(tzinfo=timezone.utc)
+        if current_ts is not None and current_ts.tzinfo is None:
+            current_ts = current_ts.replace(tzinfo=timezone.utc)
+        if current_ts is None or incoming_ts >= current_ts:
+            changed = False
+            for field in ("device_name", "pc_group", "department", "location"):
+                value = (getattr(latest, field) or "").strip()
+                if value and getattr(device, field) != value:
+                    setattr(device, field, value)
+                    changed = True
+            if changed or device.metadata_updated_at is None:
+                device.metadata_updated_at = incoming_ts
 
     device.last_seen_at = db.execute(select(func.now())).scalar_one()
     db.commit()
