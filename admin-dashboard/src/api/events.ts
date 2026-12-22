@@ -2,8 +2,16 @@ import { clearApiKey, getApiKey, getBaseUrl } from "./client";
 
 export type LiveStatus = "connected" | "reconnecting" | "disconnected";
 
+export type MeasurementsUpdatedEvent = {
+  device_id: string;
+  inserted: number;
+  latest_record_id?: number;
+  session_ids?: string[];
+  last_seen_at?: string | null;
+};
+
 export function connectAdminEvents(
-  onUpdate: () => void,
+  onUpdate: (event: MeasurementsUpdatedEvent) => void,
   onStatus?: (status: LiveStatus) => void,
 ) {
   let stopped = false;
@@ -66,12 +74,15 @@ export function connectAdminEvents(
           buffer = messages.pop() ?? "";
 
           for (const message of messages) {
-            const event = message
-              .split("\n")
-              .find((line) => line.startsWith("event:"));
-
-            if (event?.slice(6).trim() === "measurements_updated") {
-              onUpdate();
+            const lines = message.split("\n");
+            const eventName = lines.find((line) => line.startsWith("event:"))?.slice(6).trim();
+            const data = lines.filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).join("\n");
+            if (eventName === "measurements_updated" && data) {
+              try {
+                onUpdate(JSON.parse(data) as MeasurementsUpdatedEvent);
+              } catch {
+                // Ignore malformed notifications; periodic reconciliation recovers missed state.
+              }
             }
           }
         }

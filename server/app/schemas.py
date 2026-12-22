@@ -96,6 +96,11 @@ class DeviceOut(BaseModel):
     last_seen_at: Optional[datetime] = None
     latest_measurement_at: Optional[datetime] = None
     status: str = "registered"
+    total_cpu_package_energy_kwh: float = 0.0
+    total_cpu_package_energy_joules: float = 0.0
+    total_estimated_operational_co2e_grams: float = 0.0
+    avg_power_watts: float = 0.0
+    measurement_count: int = 0
 
 
 class MeasurementOut(BaseModel):
@@ -124,6 +129,7 @@ class MeasurementPage(BaseModel):
     items: List[MeasurementOut]
     next_before_timestamp: Optional[datetime] = None
     next_before_id: Optional[int] = None
+    next_after_id: Optional[int] = None
 
 
 class TimeseriesPoint(BaseModel):
@@ -133,6 +139,16 @@ class TimeseriesPoint(BaseModel):
     cpu_package_power_watts_avg: float
     estimated_operational_co2e_grams_sum: float
     sample_count: int
+
+
+class DeviceRangeSummary(BaseModel):
+    measurement_count: int
+    session_count: int
+    total_energy_joules: float
+    total_co2e_grams: float
+    interval_seconds: float
+    average_power_watts: float
+    peak_power_watts: float
 
 
 class SummaryOut(BaseModel):
@@ -161,6 +177,7 @@ class SessionOut(BaseModel):
     avg_power_watts: float
     peak_power_watts: float
     total_co2e_grams: float
+    is_active: bool = False
 
 
 class SessionDetailOut(SessionOut):

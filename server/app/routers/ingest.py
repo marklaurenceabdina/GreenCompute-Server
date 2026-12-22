@@ -39,6 +39,8 @@ def ingest(payload: IngestRequest, authorization: str | None = Header(default=No
     accepted: list[str] = []
     inserted = 0
     duplicates = 0
+    inserted_record_ids: list[int] = []
+    inserted_session_ids: set[str] = set()
 
     uuids = [r.record_uuid for r in payload.records if r.device_id == payload.device_id]
     existing = set()
@@ -84,6 +86,8 @@ def ingest(payload: IngestRequest, authorization: str | None = Header(default=No
             inserted += 1
             accepted.append(rec.record_uuid)
             existing.add(rec.record_uuid)
+            inserted_record_ids.append(m.id)
+            inserted_session_ids.add(rec.session_id or "legacy")
         except IntegrityError:
             # race/duplicate: acknowledge idempotently if row exists
             db.expunge(m)
@@ -126,6 +130,9 @@ def ingest(payload: IngestRequest, authorization: str | None = Header(default=No
         publish_measurements_updated({
             "device_id": payload.device_id,
             "inserted": inserted,
+            "latest_record_id": max(inserted_record_ids),
+            "session_ids": sorted(inserted_session_ids),
+            "last_seen_at": device.last_seen_at.isoformat() if device.last_seen_at else None,
         })
     return IngestResponse(
         ok=True,

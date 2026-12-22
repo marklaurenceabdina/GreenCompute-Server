@@ -27,7 +27,7 @@ cd server
 ## API
 - `GET /api/health`
 - `POST /api/ingest` (device bearer token) — idempotent by `UNIQUE(device_id,record_uuid)`, returns `accepted_record_uuids`.
-- Admin (`X-API-Key`, read-only): `GET/POST /api/admin/devices`, `GET /api/admin/measurements/summary`, `GET /api/admin/measurements` (cursor `before_timestamp`+`before_id`), `GET /api/admin/measurements/timeseries?bucket=minute|hour|day`.
+- Admin (`X-API-Key`, read-only): `GET/POST /api/admin/devices`, `GET /api/admin/devices/{device_id}/range-summary?from=…&to=…`, `GET /api/admin/measurements/summary`, `GET /api/admin/measurements` (date filters; newest-first cursor `before_timestamp`+`before_id`; ascending live cursor `after_id`), `GET /api/admin/measurements/timeseries?bucket=minute|hour|day`, and `GET /api/admin/sessions` (optional device and date filters). `GET /api/admin/events` streams coalesced device-scoped measurement watermarks for incremental clients.
 
 ## Production (recommended single-host)
 ```powershell

@@ -1,3 +1,5 @@
+export type DeviceStatus = 'reporting' | 'delayed' | 'offline' | string;
+
 export type Device = {
   device_id: string;
   device_name: string;
@@ -8,8 +10,16 @@ export type Device = {
   created_at: string | null;
   last_seen_at: string | null;
   latest_measurement_at: string | null;
-  status: string;
+  status: DeviceStatus;
+  total_cpu_package_energy_kwh?: number;
+  total_cpu_package_energy_joules?: number;
+  total_estimated_operational_co2e_grams?: number;
+  avg_power_watts?: number;
+  measurement_count?: number;
 };
+
+export type DevicePage = { items: Device[]; total: number; limit: number; offset: number };
+export type DeviceFilterOptions = { departments: string[]; pc_groups: string[]; locations: string[]; statuses: string[] };
 
 export type Summary = {
   measurements: number;
@@ -59,6 +69,16 @@ export type TimeseriesPoint = {
   sample_count: number;
 };
 
+export type DeviceRangeSummary = {
+  measurement_count: number;
+  session_count: number;
+  total_energy_joules: number;
+  total_co2e_grams: number;
+  interval_seconds: number;
+  average_power_watts: number;
+  peak_power_watts: number;
+};
+
 export type SessionSummary = {
   session_id: string;
   device_id: string;
@@ -72,6 +92,7 @@ export type SessionSummary = {
   avg_power_watts: number;
   peak_power_watts: number;
   total_co2e_grams: number;
+  is_active: boolean;
 };
 
 export type SessionDetail = SessionSummary & {

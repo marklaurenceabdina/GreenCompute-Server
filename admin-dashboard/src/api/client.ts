@@ -8,11 +8,13 @@ export function setApiKey(v: string) { sessionStorage.setItem(KEY, v.trim()); }
 export function clearApiKey() { sessionStorage.removeItem(KEY); }
 export function getBaseUrl() { return BASE; }
 
-export async function apiGet<T>(path: string, params?: Record<string, string | number | undefined | null>): Promise<T> {
+export async function apiGet<T>(path: string, params?: Record<string, string | number | boolean | undefined | null | (string | number | boolean)[]>): Promise<T> {
   const url = new URL(BASE + path);
   if (params) {
     for (const [k, v] of Object.entries(params)) {
-      if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
+      if (v === undefined || v === null || v === "") continue;
+      if (Array.isArray(v)) { for (const item of v) { if (item !== undefined && item !== null && item !== "") url.searchParams.append(k, String(item)); } continue; }
+      url.searchParams.set(k, String(v));
     }
   }
   const key = getApiKey();

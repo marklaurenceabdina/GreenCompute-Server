@@ -1,210 +1,620 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, useParams } from "react-router-dom";
-import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend } from "recharts";
-import { getDevices, getMeasurements, getSessions, getTimeseries } from "../api/endpoints";
-import { connectAdminEvents, type LiveStatus } from "../api/events";
-import type { Device, Measurement, SessionSummary, TimeseriesPoint } from "../api/types";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import { getDeviceRangeSummary, getDevices, getMeasurements, getSessions, getTimeseries } from "../api/endpoints";
+import { connectAdminEvents, type LiveStatus, type MeasurementsUpdatedEvent } from "../api/events";
+import type { Device, DeviceRangeSummary, Measurement, SessionSummary, TimeseriesPoint } from "../api/types";
 
-function fmtDate(s: string | null) { return s ? new Date(s).toLocaleString() : "—"; }
+type Range = "24h" | "7d" | "30d";
+type Tab = "overview" | "sessions" | "raw";
+type Cursor = { before_timestamp: string; before_id: number } | null;
+type ChartPoint = TimeseriesPoint & { time_ms: number; energy_wh: number; gap?: boolean };
 
-function fmtDuration(seconds: number) {
+const RANGE_MS: Record<Range, number> = { "24h": 24 * 60 * 60_000, "7d": 7 * 24 * 60 * 60_000, "30d": 30 * 24 * 60 * 60_000 };
+const RANGE_LABEL: Record<Range, string> = { "24h": "Last 24 hours", "7d": "Last 7 days", "30d": "Last 30 days" };
+const PAGE_SIZE = 50;
+const BUCKET_MS: Record<string, number> = { hour: 60 * 60_000, day: 24 * 60 * 60_000 };
+
+function chartBucketStart(timestamp: string, bucket: string) {
+  const date = new Date(timestamp);
+  date.setUTCMinutes(0, 0, 0);
+  if (bucket === "day") date.setUTCHours(0, 0, 0, 0);
+  return date.toISOString();
+}
+
+function addMeasurementsToSeries(series: TimeseriesPoint[], rows: Measurement[], bucket: string) {
+  const next = new Map(series.map((point) => [new Date(point.bucket_start).getTime(), point]));
+  const additions = new Map<number, Measurement[]>();
+  for (const row of rows) {
+    const time = new Date(chartBucketStart(row.timestamp, bucket)).getTime();
+    additions.set(time, [...(additions.get(time) ?? []), row]);
+  }
+  for (const [time, added] of additions) {
+    const previous = next.get(time);
+    const energy = added.reduce((total, row) => total + row.energy_joules, 0);
+    const co2e = added.reduce((total, row) => total + row.carbon_emissions * 1000, 0);
+    const sampleCount = added.length;
+    const priorCount = previous?.sample_count ?? 0;
+    const priorPowerTotal = (previous?.cpu_package_power_watts_avg ?? 0) * priorCount;
+    const powerTotal = added.reduce((total, row) => total + row.power_watts, 0);
+    const energyTotal = (previous?.cpu_package_energy_joules_sum ?? 0) + energy;
+    next.set(time, {
+      bucket_start: new Date(time).toISOString(),
+      cpu_package_energy_joules_sum: energyTotal,
+      cpu_package_energy_kwh_sum: energyTotal / 3_600_000,
+      cpu_package_power_watts_avg: (priorPowerTotal + powerTotal) / (priorCount + sampleCount),
+      estimated_operational_co2e_grams_sum: (previous?.estimated_operational_co2e_grams_sum ?? 0) + co2e,
+      sample_count: priorCount + sampleCount,
+    });
+  }
+  return [...next.values()].sort((a, b) => new Date(a.bucket_start).getTime() - new Date(b.bucket_start).getTime());
+}
+
+function dateRange(range: Range) {
+  const to = new Date();
+  return { from: new Date(to.getTime() - RANGE_MS[range]).toISOString(), to: to.toISOString() };
+}
+
+function fmtDate(value: string | null | undefined) {
+  return value ? new Date(value).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "—";
+}
+
+function fmtDuration(seconds: number | null | undefined) {
+  if (seconds == null || !Number.isFinite(seconds)) return "—";
   const total = Math.max(0, Math.round(seconds));
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  if (h > 0) return `${h}h ${m}m ${s}s`;
-  if (m > 0) return `${m}m ${s}s`;
-  return `${s}s`;
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const remaining = total % 60;
+  if (hours) return `${hours}h ${minutes}m`;
+  if (minutes) return `${minutes}m ${remaining}s`;
+  return `${remaining}s`;
+}
+
+function fmtCO2e(grams: number) {
+  if (grams < 0.01) return `${(grams * 1000).toFixed(1)} mg`;
+  if (grams >= 1000) return `${(grams / 1000).toFixed(2)} kg`;
+  return `${grams.toFixed(2)} g`;
+}
+
+function relativeTime(value: string | null | undefined, now: number) {
+  if (!value) return "No recent contact";
+  const seconds = Math.max(0, Math.floor((now - new Date(value).getTime()) / 1000));
+  if (seconds < 5) return "Just now";
+  if (seconds < 60) return `${seconds} s ago`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} hr ago`;
+  return `${Math.floor(hours / 24)} d ago`;
+}
+
+function deviceStatus(device: Device | null, now: number) {
+  if (!device?.active || !device.last_seen_at) return "offline";
+  const age = Math.max(0, now - new Date(device.last_seen_at).getTime());
+  if (age <= 5 * 60_000) return "reporting";
+  if (age <= 30 * 60_000) return "delayed";
+  return "offline";
+}
+
+function EnergyTooltip({ active, payload, label, metric }: { active?: boolean; payload?: Array<{ payload?: ChartPoint }>; label?: string | number; metric?: "energy" | "power" }) {
+  const point = payload?.[0]?.payload;
+  if (!active || !point || point.gap) return null;
+  const time = typeof label === "number" ? label : point.time_ms;
+  return (
+    <div className="chart-tooltip">
+      <strong>{fmtDate(new Date(time).toISOString())}</strong>
+      <span>{metric === "power" ? `${point.cpu_package_power_watts_avg.toFixed(2)} W average power` : `${point.energy_wh.toFixed(3)} Wh CPU package energy`}</span>
+      <span>{fmtCO2e(point.estimated_operational_co2e_grams_sum)} estimated CO2e</span>
+      <span>{point.sample_count.toLocaleString()} measurements</span>
+    </div>
+  );
+}
+
+function downloadCsv(rows: Measurement[], deviceName: string) {
+  const header = ["Timestamp (ISO)", "CPU package power (W)", "Estimated CO2e (g)", "CPU package energy (J)", "Interval (s)", "Emission factor (kg CO2e/kWh)"];
+  const values = rows.map((row) => [row.timestamp, row.power_watts, row.carbon_emissions * 1000, row.energy_joules, row.interval_seconds, row.emission_factor]);
+  const csv = [header, ...values].map((line) => line.map((value) => `"${String(value).replace(/"/g, '""')}"`).join(",")).join("\r\n");
+  const blob = new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = `${deviceName.trim().replace(/[^\w-]+/g, "-") || "device"}-measurements.csv`;
+  anchor.click();
+  URL.revokeObjectURL(url);
 }
 
 export function DeviceDetailPage() {
   const { deviceId = "" } = useParams();
   const id = decodeURIComponent(deviceId);
+  const navigate = useNavigate();
   const [device, setDevice] = useState<Device | null>(null);
+  const [latestMeasurement, setLatestMeasurement] = useState<Measurement | null>(null);
+  const [summary, setSummary] = useState<DeviceRangeSummary | null>(null);
   const [series, setSeries] = useState<TimeseriesPoint[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [rows, setRows] = useState<Measurement[]>([]);
-  const [cursor, setCursor] = useState<{ before_timestamp?: string; before_id?: number } | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [bucket, setBucket] = useState("hour");
+  const [cursor, setCursor] = useState<Cursor>(null);
+  const [range, setRange] = useState<Range>("7d");
+  const [tab, setTab] = useState<Tab>("overview");
+  const [live, setLive] = useState(true);
   const [liveStatus, setLiveStatus] = useState<LiveStatus>("disconnected");
-  const refreshing = useRef(false);
+  const [now, setNow] = useState(Date.now());
+  const [hideShort, setHideShort] = useState(false);
+  const [showAllSessions, setShowAllSessions] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadingRaw, setLoadingRaw] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [rawError, setRawError] = useState<string | null>(null);
+  const [copyMessage, setCopyMessage] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [rawRevision, setRawRevision] = useState(0);
+  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
+  const [bucketMode, setBucketMode] = useState<"auto" | "hour" | "day">("auto");
+  const [chartMetric, setChartMetric] = useState<"energy" | "power">("energy");
+  const requestId = useRef(0);
+  const rawRequestId = useRef(0);
+  const deviceGeneration = useRef(0);
+  const activeDeviceId = useRef(id);
+  const rawLoadedKey = useRef("");
+  const rawLoadedRevision = useRef(-1);
+  const afterId = useRef<number | null>(null);
+  const pendingWatermark = useRef(0);
+  const drainingMeasurements = useRef(false);
+  const activeRange = useRef(range);
+  const activeBucket = useRef(range === "30d" ? "day" : "hour");
+  const activeTab = useRef(tab);
+  const knownSessionIds = useRef(new Set<string>());
+  const sessionsReady = useRef(false);
+  const bucket = bucketMode === "auto" ? (range === "30d" ? "day" : "hour") : bucketMode;
+  const periodLabel = RANGE_LABEL[range];
 
-  const load = useCallback(async (showLoading = false) => {
-    if (refreshing.current) return;
-    refreshing.current = true;
-    if (showLoading) setLoading(true);
-    setErr(null);
+  activeDeviceId.current = id;
+  activeRange.current = range;
+  activeBucket.current = bucket;
+  activeTab.current = tab;
+
+  const status = deviceStatus(device, now);
+  const isOffline = status === "offline";
+  const liveEnabled = live && !isOffline;
+  const updatedLabel = updatedAt ? (Math.max(0, Math.floor((now - updatedAt) / 1000)) < 5 ? "just now" : relativeTime(new Date(updatedAt).toISOString(), now)) : "-";
+
+  const drainMeasurements = useCallback(async (watermark = 0) => {
+    if (id !== activeDeviceId.current) return;
+    const generation = deviceGeneration.current;
+    pendingWatermark.current = Math.max(pendingWatermark.current, watermark);
+    if (afterId.current === null || drainingMeasurements.current) return;
+    drainingMeasurements.current = true;
+    let morePages = false;
+    let stalled = false;
+    let sessionsChanged = false;
     try {
-      const [devs, ts, sess, page] = await Promise.all([
-        getDevices(),
-        getTimeseries({ device_id: id, bucket }),
-        getSessions({ device_id: id, limit: 100 }),
-        getMeasurements({ device_id: id, limit: 50 }),
-      ]);
-      setDevice(Array.isArray(devs) ? devs.find((d) => d.device_id === id) || null : null);
-      setSeries(Array.isArray(ts) ? ts : []);
-      setSessions(Array.isArray(sess) ? sess : []);
-      setRows(Array.isArray(page?.items) ? page.items : []);
-      setCursor(page.next_before_timestamp && page.next_before_id ? { before_timestamp: page.next_before_timestamp, before_id: page.next_before_id } : null);
-    } catch (e: any) {
-      setErr(e?.message || "Failed to load");
+      do {
+        const page = await getMeasurements({ device_id: id, limit: 500, after_id: afterId.current });
+        if (generation !== deviceGeneration.current || id !== activeDeviceId.current) return;
+        const added = page.items.filter((row) => row.id > (afterId.current ?? 0));
+        if (added.length === 0) {
+          stalled = true;
+          break;
+        }
+        afterId.current = Math.max(afterId.current ?? 0, ...added.map((row) => row.id));
+        morePages = added.length === 500;
+
+        const period = dateRange(activeRange.current);
+        const fromMs = new Date(period.from).getTime();
+        const toMs = new Date(period.to).getTime();
+        const inRange = added.filter((row) => {
+          const time = new Date(row.timestamp).getTime();
+          return time >= fromMs && time <= toMs;
+        });
+
+        if (added.length) {
+          const latest = added.reduce((current, row) => new Date(row.timestamp) > new Date(current.timestamp) ? row : current);
+          setLatestMeasurement((current) => !current || new Date(latest.timestamp) >= new Date(current.timestamp) ? latest : current);
+        }
+        if (inRange.length) {
+          const energy = inRange.reduce((total, row) => total + row.energy_joules, 0);
+          const co2e = inRange.reduce((total, row) => total + row.carbon_emissions * 1000, 0);
+          const interval = inRange.reduce((total, row) => total + row.interval_seconds, 0);
+          const peak = Math.max(...inRange.map((row) => row.power_watts));
+          setSummary((current) => current ? {
+            ...current,
+            measurement_count: current.measurement_count + inRange.length,
+            total_energy_joules: current.total_energy_joules + energy,
+            total_co2e_grams: current.total_co2e_grams + co2e,
+            interval_seconds: current.interval_seconds + interval,
+            average_power_watts: current.interval_seconds + interval > 0
+              ? (current.average_power_watts * current.interval_seconds + energy) / (current.interval_seconds + interval)
+              : 0,
+            peak_power_watts: Math.max(current.peak_power_watts, peak),
+          } : current);
+          setSeries((current) => addMeasurementsToSeries(current, inRange, activeBucket.current));
+          if (activeTab.current === "raw") {
+            setRows((current) => {
+              const existing = new Set(current.map((row) => row.id));
+              return [...inRange.filter((row) => !existing.has(row.id)), ...current]
+                .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+            });
+          }
+
+          const newSessions = [...new Set(inRange.map((row) => row.session_id || "legacy"))]
+            .filter((sessionId) => !knownSessionIds.current.has(sessionId));
+          const sessionDeltas = new Map<string, Measurement[]>();
+          for (const row of inRange) {
+            const sessionId = row.session_id || "legacy";
+            sessionDeltas.set(sessionId, [...(sessionDeltas.get(sessionId) ?? []), row]);
+          }
+          setSessions((current) => current.map((session) => {
+            const changedRows = sessionDeltas.get(session.session_id);
+            if (!changedRows) return session;
+            const addedEnergy = changedRows.reduce((total, row) => total + row.energy_joules, 0);
+            const addedDuration = changedRows.reduce((total, row) => total + row.interval_seconds, 0);
+            const totalEnergy = session.total_energy_joules + addedEnergy;
+            const totalDuration = session.duration_seconds + addedDuration;
+            return {
+              ...session,
+              started_at: changedRows.reduce((value, row) => row.timestamp < value ? row.timestamp : value, session.started_at),
+              ended_at: changedRows.reduce((value, row) => row.timestamp > value ? row.timestamp : value, session.ended_at),
+              duration_seconds: totalDuration,
+              sample_count: session.sample_count + changedRows.length,
+              total_energy_joules: totalEnergy,
+              total_energy_kwh: totalEnergy / 3_600_000,
+              avg_power_watts: totalDuration > 0 ? totalEnergy / totalDuration : session.avg_power_watts,
+              peak_power_watts: Math.max(session.peak_power_watts, ...changedRows.map((row) => row.power_watts)),
+              total_co2e_grams: session.total_co2e_grams + changedRows.reduce((total, row) => total + row.carbon_emissions * 1000, 0),
+              is_active: true,
+            };
+          }));
+          if (sessionsReady.current && newSessions.length) {
+            newSessions.forEach((sessionId) => knownSessionIds.current.add(sessionId));
+            sessionsChanged = true;
+            setSummary((current) => current ? { ...current, session_count: current.session_count + newSessions.length } : current);
+          }
+        }
+      } while (morePages || afterId.current < pendingWatermark.current);
+
+      if (sessionsChanged) {
+        const period = dateRange(activeRange.current);
+        const updated = await getSessions({ device_id: id, limit: 500, ...period });
+        if (generation !== deviceGeneration.current || id !== activeDeviceId.current) return;
+        setSessions(updated);
+        knownSessionIds.current = new Set(updated.map((session) => session.session_id));
+      }
+    } catch {
+      // Keep the current cursor; the periodic delta drain retries without reloading report history.
     } finally {
-      refreshing.current = false;
-      setLoading(false);
+      if (generation === deviceGeneration.current && id === activeDeviceId.current) {
+        drainingMeasurements.current = false;
+        if (!stalled && afterId.current !== null && afterId.current < pendingWatermark.current) {
+          void drainMeasurements(pendingWatermark.current);
+        }
+      }
     }
-  }, [id, bucket]);
+  }, [id]);
 
   useEffect(() => {
-    void load(true);
-    const disconnect = connectAdminEvents(
-      () => void load(false),
-      setLiveStatus,
-    );
-    return disconnect;
-  }, [load]);
+    const timer = window.setInterval(() => setNow(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
-  const loadMore = async () => {
-    if (!cursor) return;
-    try {
-      const page = await getMeasurements({ device_id: id, limit: 50, ...cursor });
-      setRows(r => [...r, ...page.items]);
+  useEffect(() => {
+    let cancelled = false;
+    deviceGeneration.current += 1;
+    afterId.current = null;
+    pendingWatermark.current = 0;
+    drainingMeasurements.current = false;
+    sessionsReady.current = false;
+    knownSessionIds.current.clear();
+    void getMeasurements({ device_id: id, limit: 1 }).then((page) => {
+      if (cancelled) return;
+      const latest = page.items[0] ?? null;
+      afterId.current = latest?.id ?? 0;
+      setLatestMeasurement(latest);
+      if (pendingWatermark.current > (afterId.current ?? 0)) void drainMeasurements(pendingWatermark.current);
+    }).catch(() => {
+      // The SSE watermark and periodic delta fallback retry from the next successful baseline.
+    });
+    return () => { cancelled = true; };
+  }, [id, drainMeasurements]);
+
+  useEffect(() => {
+    if (isOffline && live) setLive(false);
+  }, [isOffline, live]);
+
+  useEffect(() => {
+    if (!liveEnabled) {
+      setLiveStatus("disconnected");
+      return;
+    }
+    const handleUpdate = (event: MeasurementsUpdatedEvent) => {
+      if (event.device_id !== id) return;
+      if (event.last_seen_at) {
+        setDevice((current) => current?.device_id === id ? { ...current, last_seen_at: event.last_seen_at ?? current.last_seen_at } : current);
+      }
+      void drainMeasurements(event.latest_record_id ?? 0);
+    };
+    const disconnect = connectAdminEvents(handleUpdate, (nextStatus) => {
+      setLiveStatus(nextStatus);
+      if (nextStatus === "connected") void drainMeasurements(pendingWatermark.current);
+    });
+    return disconnect;
+  }, [liveEnabled, id, drainMeasurements]);
+
+  useEffect(() => { setShowAllSessions(false); }, [id, range]);
+
+  useEffect(() => {
+    const currentRequest = ++requestId.current;
+    const period = dateRange(range);
+    sessionsReady.current = false;
+    knownSessionIds.current.clear();
+    setLoading(true);
+    setError(null);
+    setSummary(null);
+    setSeries([]);
+    setSessions([]);
+    void Promise.all([
+      getDevices(),
+      getDeviceRangeSummary(id, period),
+      getTimeseries({ device_id: id, bucket, ...period }),
+      getSessions({ device_id: id, limit: 500, ...period }),
+    ]).then(([devices, nextSummary, nextSeries, nextSessions]) => {
+      if (currentRequest !== requestId.current) return;
+      setDevice(devices.find((item) => item.device_id === id) ?? null);
+      setSummary(nextSummary);
+      setSeries([...nextSeries].sort((a, b) => new Date(a.bucket_start).getTime() - new Date(b.bucket_start).getTime()));
+      setSessions(nextSessions);
+      knownSessionIds.current = new Set(nextSessions.map((session) => session.session_id));
+      sessionsReady.current = true;
+      setUpdatedAt(Date.now());
+    }).catch((e: unknown) => {
+      if (currentRequest === requestId.current) setError(e instanceof Error ? e.message : "Failed to load device report");
+    }).finally(() => {
+      if (currentRequest === requestId.current) setLoading(false);
+    });
+    return () => { requestId.current += 1; };
+  }, [id, range, bucket, revision]);
+
+  useEffect(() => {
+    if (!liveEnabled) return;
+    const reconcile = async () => {
+      const generation = deviceGeneration.current;
+      const period = dateRange(activeRange.current);
+      try {
+        const [devices, nextSummary, nextSeries] = await Promise.all([
+          getDevices(),
+          getDeviceRangeSummary(id, period),
+          getTimeseries({ device_id: id, bucket: activeBucket.current, ...period }),
+        ]);
+        if (generation !== deviceGeneration.current || id !== activeDeviceId.current) return;
+        setDevice(devices.find((item) => item.device_id === id) ?? null);
+        setSummary(nextSummary);
+        setSeries([...nextSeries].sort((a, b) => new Date(a.bucket_start).getTime() - new Date(b.bucket_start).getTime()));
+        setUpdatedAt(Date.now());
+      } catch {
+        // Keep showing the last good report; SSE catch-up continues independently.
+      }
+      if (generation === deviceGeneration.current && id === activeDeviceId.current) {
+        void drainMeasurements(pendingWatermark.current);
+      }
+    };
+    const timer = window.setInterval(() => void reconcile(), 60_000);
+    return () => window.clearInterval(timer);
+  }, [id, live, drainMeasurements]);
+
+  useEffect(() => {
+    if (tab !== "raw") return;
+    const key = `${id}:${range}`;
+    if (rawLoadedKey.current === key && rawLoadedRevision.current === rawRevision) return;
+    const currentRequest = ++rawRequestId.current;
+    const period = dateRange(range);
+    setLoadingRaw(true);
+    setRawError(null);
+    setRows([]);
+    setCursor(null);
+    void getMeasurements({ device_id: id, limit: PAGE_SIZE, ...period }).then((page) => {
+      if (currentRequest !== rawRequestId.current) return;
+      setRows((current) => {
+        const merged = new Map(current.map((row) => [row.id, row]));
+        page.items.forEach((row) => merged.set(row.id, row));
+        return [...merged.values()].sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+      });
+      rawLoadedKey.current = key;
+      rawLoadedRevision.current = rawRevision;
       setCursor(page.next_before_timestamp && page.next_before_id ? { before_timestamp: page.next_before_timestamp, before_id: page.next_before_id } : null);
-    } catch (e: any) { setErr(e?.message || "Failed to load more"); }
+    }).catch((e: unknown) => {
+      if (currentRequest === rawRequestId.current) setRawError(e instanceof Error ? e.message : "Failed to load measurements");
+    }).finally(() => {
+      if (currentRequest === rawRequestId.current) setLoadingRaw(false);
+    });
+    return () => { rawRequestId.current += 1; };
+  }, [id, range, tab, rawRevision]);
+
+  const loadMore = useCallback(async () => {
+    if (!cursor || loadingMore) return;
+    const currentRequest = rawRequestId.current;
+    const period = dateRange(range);
+    setLoadingMore(true);
+    setRawError(null);
+    try {
+      const page = await getMeasurements({ device_id: id, limit: PAGE_SIZE, ...period, ...cursor });
+      if (currentRequest !== rawRequestId.current) return;
+      setRows((previous) => [...previous, ...page.items]);
+      setCursor(page.next_before_timestamp && page.next_before_id ? { before_timestamp: page.next_before_timestamp, before_id: page.next_before_id } : null);
+    } catch (e: unknown) {
+      if (currentRequest === rawRequestId.current) setRawError(e instanceof Error ? e.message : "Failed to load more measurements");
+    } finally {
+      if (currentRequest === rawRequestId.current) setLoadingMore(false);
+    }
+  }, [cursor, id, loadingMore, range]);
+
+  const copyDeviceId = async () => {
+    try {
+      await navigator.clipboard.writeText(id);
+      setCopyMessage("Copied");
+      window.setTimeout(() => setCopyMessage(""), 1500);
+    } catch {
+      setCopyMessage("Copy unavailable");
+      window.setTimeout(() => setCopyMessage(""), 1800);
+    }
   };
 
+  const chartData = useMemo<ChartPoint[]>(() => {
+    const base = series.map((point) => ({
+      ...point,
+      time_ms: new Date(point.bucket_start).getTime(),
+      energy_wh: point.cpu_package_energy_joules_sum / 3600,
+    })).filter((point) => Number.isFinite(point.time_ms)).sort((a, b) => a.time_ms - b.time_ms);
+    if (base.length < 2) return base;
+    const gapMs = (BUCKET_MS[bucket] ?? 60 * 60_000) * 1.5;
+    const out: ChartPoint[] = [];
+    for (let i = 0; i < base.length; i += 1) {
+      out.push(base[i]);
+      const next = base[i + 1];
+      if (next && next.time_ms - base[i].time_ms > gapMs) {
+        out.push({ ...base[i], time_ms: base[i].time_ms + (BUCKET_MS[bucket] ?? 60 * 60_000), energy_wh: Number.NaN, gap: true });
+      }
+    }
+    return out;
+  }, [series, bucket]);
+
+  const shownSessions = sessions.filter((session) => {
+    return !hideShort || session.duration_seconds == null || session.duration_seconds >= 30 || session.is_active;
+  });
+  const visibleSessions = showAllSessions ? shownSessions : shownSessions.slice(0, 10);
+  const totalWh = (summary?.total_energy_joules ?? 0) / 3600;
+  const avgWhPerDay = range === "24h" ? totalWh : totalWh / (range === "7d" ? 7 : 30);
+  const avgSessionMin = summary && summary.session_count > 0 ? (summary.interval_seconds / summary.session_count / 60) : 0;
+  const peakPoint = series.reduce<TimeseriesPoint | null>((best, point) => !best || point.cpu_package_power_watts_avg > best.cpu_package_power_watts_avg ? point : best, null);
+  const latestAge = latestMeasurement ? relativeTime(latestMeasurement.timestamp, now) : "no readings";
+  const latestLabel = latestMeasurement ? `${latestMeasurement.power_watts.toFixed(2)} W · ${latestAge}` : "No readings";
+  const latestFresh = !!latestMeasurement && (now - new Date(latestMeasurement.timestamp).getTime()) <= 5 * 60_000;
+  const noDataInRange = !loading && !error && (summary?.measurement_count ?? 0) === 0;
+
   return (
-    <div className="page">
-      <div className="page-head">
-        <div>
-          <p className="muted small"><Link to="/devices">Devices</Link> / detail</p>
-          <h2>{device?.device_name || id}</h2>
-          <p className="muted small mono">{id}</p>
+    <div className="page device-detail">
+      <div className="page-head device-page-head">
+        <div className="device-head-main">
+          <p className="muted small breadcrumb"><Link to="/devices">Devices</Link> / {device?.device_name || "Device detail"}</p>
+          <div className="device-title-row"><h2>{device?.device_name || id}</h2><span className={`status-badge ${status}`}>{status === "reporting" ? "Reporting" : status === "delayed" ? "Delayed" : "Offline"}</span><span className="muted small status-seen">Last seen {relativeTime(device?.last_seen_at, now)}</span></div>
+          <div className="device-subline">
+            <span className="id-chip" title={id}><span className="mono">{id}</span><button className="copy-button" onClick={() => void copyDeviceId()} aria-label="Copy device ID">{copyMessage || "Copy"}</button></span>
+            {device?.pc_group && <span className="meta-chip">{device.pc_group}</span>}
+            {device?.department && <span className="meta-chip">{device.department}</span>}
+            {device?.location && <span className="meta-chip">{device.location}</span>}
+          </div>
         </div>
-        <div className="row">
-          <select value={bucket} onChange={e => setBucket(e.target.value)}>
-            <option value="minute">Minute</option>
-            <option value="hour">Hour</option>
-            <option value="day">Day</option>
-          </select>
-          <span className={"pill " + (liveStatus === "connected" ? "ok" : "idle")}>
-            {liveStatus === "connected" ? "Live" : liveStatus === "reconnecting" ? "Reconnecting..." : "Disconnected"}
-          </span>
-          <button onClick={() => void load(true)}>Refresh</button>
+        <div className="device-tools">
+          <div className="range-control" aria-label="Reporting range">
+            {(["24h", "7d", "30d"] as Range[]).map((option) => <button key={option} type="button" className={range === option ? "selected" : ""} onClick={() => setRange(option)}>{option === "24h" ? "24 hours" : option === "7d" ? "7 days" : "30 days"}</button>)}
+          </div>
+          <label className={`live-toggle ${isOffline ? "disabled" : ""}`} title={isOffline ? "Device is offline" : (liveStatus === "connected" ? "Live updates connected" : "Live updates disconnected")}>
+            <button type="button" role="switch" aria-checked={liveEnabled} aria-label="Live updates" className={`switch ${liveEnabled ? "on" : ""}`} disabled={isOffline} onClick={() => setLive((v) => !v)}><span className="switch-thumb" /></button>
+            <span className={liveEnabled && liveStatus === "connected" ? "live-indicator active" : "live-indicator"} />Live
+          </label>
+          <span className="muted small updated-at">Updated {updatedLabel}</span>
+          <button className="button-secondary" onClick={() => { setRevision((value) => value + 1); if (tab === "raw") setRawRevision((value) => value + 1); }}>Refresh</button>
         </div>
       </div>
 
-      {err && <div className="card error">Error: {err}</div>}
-      {loading && <div className="card">Loading...</div>}
+      <div className="detail-tabs-row">
+        <div className="detail-tabs" role="tablist" aria-label="Device report sections">
+          {([["overview", "Overview"], ["sessions", "Sessions"], ["raw", "Raw Data"]] as Array<[Tab, string]>).map(([key, label]) => <button key={key} role="tab" aria-selected={tab === key} className={tab === key ? "active" : ""} onClick={() => setTab(key)}>{label}</button>)}
+        </div>
+        <span className="range-caption">{periodLabel} · {fmtDate(dateRange(range).from)} - {fmtDate(dateRange(range).to)}</span>
+      </div>
 
-      {!loading && (
+      {error && <div className="card error" role="alert">Error: {error}</div>}
+      {loading && <div className="card loading-state">Loading {periodLabel.toLowerCase()} report…</div>}
+
+      {!loading && !error && tab === "overview" && (
         <>
-          <div className="grid2">
-            <div className="card stat"><div className="label">Status</div><div className="value">{device?.status || "unknown"}</div></div>
-            <div className="card stat"><div className="label">Last seen / latest measurement</div><div className="value small">{fmtDate(device?.last_seen_at || device?.latest_measurement_at || null)}</div></div>
+          {noDataInRange && <div className="card empty-state"><h3>No measurements in this range</h3><p className="muted">Last seen {relativeTime(device?.last_seen_at, now)}. Try a wider range.</p><div className="row" style={{marginTop:10}}>{range === "24h" && <button className="button-secondary" onClick={() => setRange("7d")}>Try 7 days</button>}{range !== "30d" && <button className="button-secondary" onClick={() => setRange("30d")}>Try 30 days</button>}</div></div>}
+          <div className="grid4 summary-cards">
+            <div className="card stat compact-stat"><div className="label">Total CPU package energy</div><div className="value">{totalWh.toLocaleString(undefined, { maximumFractionDigits: 2 })} <span>Wh</span></div><div className="stat-sub">≈ {avgWhPerDay.toFixed(2)} Wh per day</div></div>
+            <div className="card stat compact-stat"><div className="label">Estimated CO2e</div><div className="value">{fmtCO2e(summary?.total_co2e_grams ?? 0)}</div><div className="stat-sub">Per-measurement emission factor (operational)</div></div>
+            <div className="card stat compact-stat"><div className="label">Average / peak power</div><div className="value">{(summary?.average_power_watts ?? 0).toFixed(1)} <span>W avg</span></div><div className="stat-sub">Peak {(summary?.peak_power_watts ?? 0).toFixed(1)} W · CPU package (RAPL)</div></div>
+            <div className="card stat compact-stat"><div className="label">Sessions in range</div><div className="value">{(summary?.session_count ?? 0).toLocaleString()}</div><div className="stat-sub">{summary?.session_count ? `avg ${avgSessionMin < 1 ? `${Math.round(avgSessionMin * 60)} s` : `${avgSessionMin.toFixed(1)} min`} per session` : "No sessions in range"}</div></div>
           </div>
-
-          <div className="card">
-            <h3>CPU package power (avg, W)</h3>
-            <p className="muted small">RAPL CPU package metrics only. Not whole-system wall power.</p>
-            <div style={{ width: "100%", height: 280 }}>
-              {series.length === 0 ? <div className="muted">No data for selected range.</div> : (
-                <ResponsiveContainer>
-                  <LineChart data={series}>
-                    <CartesianGrid strokeDasharray="3 3" />
-                    <XAxis dataKey="bucket_start" tickFormatter={(v) => new Date(v).toLocaleString()} minTickGap={30} />
-                    <YAxis />
-                    <Tooltip labelFormatter={(v) => new Date(String(v)).toLocaleString()} />
-                    <Legend />
-                    <Line type="monotone" dataKey="cpu_package_power_watts_avg" name="Avg power (W)" dot={false} stroke="#2f7d4f" />
-                  </LineChart>
+          <div className="card chart-card">
+            <div className="row-between chart-heading">
+              <div><h3>CPU package {chartMetric === "energy" ? "energy" : "power"}</h3><p className="muted small">Energy is CPU package energy measured via RAPL; not whole-system wall power.</p></div>
+              <div className="row chart-controls">
+                <span className={`live-reading ${latestFresh ? "fresh" : "stale"}`} title={latestMeasurement ? `Latest reading ${fmtDate(latestMeasurement.timestamp)}` : "No readings"}>Latest {latestLabel}</span>
+                <div className="seg small-seg" role="group" aria-label="Chart metric">
+                  <button type="button" className={chartMetric === "energy" ? "on" : ""} onClick={() => setChartMetric("energy")}>Energy</button>
+                  <button type="button" className={chartMetric === "power" ? "on" : ""} onClick={() => setChartMetric("power")}>Avg power</button>
+                </div>
+                <select className="bucket-select" value={bucketMode} onChange={(e) => setBucketMode(e.target.value as "auto" | "hour" | "day")} aria-label="Bucket size">
+                  <option value="auto">Auto bucket</option>
+                  <option value="hour">Per hour</option>
+                  <option value="day">Per day</option>
+                </select>
+              </div>
+            </div>
+            <div className="chart-wrap">
+              {chartData.filter(p => !p.gap).length === 0 ? <div className="empty-state">No measurements in this reporting range.</div> : (
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={chartData} margin={{ top: 8, right: 14, left: 0, bottom: 0 }}>
+                    <defs><linearGradient id="energyFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#2f7d4f" stopOpacity={0.24} /><stop offset="95%" stopColor="#2f7d4f" stopOpacity={0.02} /></linearGradient></defs>
+                    <CartesianGrid vertical={false} stroke="#e8eee9" strokeDasharray="3 4" />
+                    <XAxis dataKey="time_ms" type="number" scale="time" domain={chartData.length === 1 ? [chartData[0].time_ms - (BUCKET_MS[bucket] ?? 3600000), chartData[0].time_ms + (BUCKET_MS[bucket] ?? 3600000)] : ["dataMin", "dataMax"]} tickCount={6} minTickGap={24} tickFormatter={(value: number) => new Date(value).toLocaleString([], { month: "short", day: "numeric", hour: bucket === "day" ? undefined : "numeric" })} tick={{ fontSize: 11, fill: "#62756a" }} />
+                    <YAxis tick={{ fontSize: 11, fill: "#62756a" }} width={60} tickFormatter={(value: number) => `${Number(value).toFixed(chartMetric === "energy" ? 2 : 1)}`} label={{ value: chartMetric === "energy" ? "Wh" : "W", angle: -90, position: "insideLeft", fill: "#62756a", fontSize: 11 }} />
+                    <Tooltip content={<EnergyTooltip metric={chartMetric} />} />
+                    <Area type="monotone" dataKey={chartMetric === "energy" ? "energy_wh" : "cpu_package_power_watts_avg"} name={chartMetric === "energy" ? "CPU package energy" : "Average power"} stroke="#2f7d4f" strokeWidth={2} fill="url(#energyFill)" activeDot={{ r: 4 }} dot={chartData.filter(p=>!p.gap).length === 1 ? { r: 3, fill: "#2f7d4f" } : false} connectNulls={false} />
+                  </AreaChart>
                 </ResponsiveContainer>
               )}
             </div>
-          </div>
-
-          <div className="card">
-            <h3>CPU package energy (sum, kWh) & estimated operational CO₂e (sum, g)</h3>
-            <p className="muted small">Energy is CPU package energy (RAPL). CO₂e is estimated from that energy only.</p>
-            <div style={{ width: "100%", height: 280 }}>
-              {series.length === 0 ? <div className="muted">No data for selected range.</div> : (
-                <ResponsiveContainer>
-                  <LineChart data={series}>
-                    <CartesianGrid strokeDasharray="3 3" />
-                    <XAxis dataKey="bucket_start" tickFormatter={(v) => new Date(v).toLocaleString()} minTickGap={30} />
-                    <YAxis yAxisId="kwh" />
-                    <YAxis yAxisId="co2" orientation="right" />
-                    <Tooltip labelFormatter={(v) => new Date(String(v)).toLocaleString()} />
-                    <Legend />
-                    <Line yAxisId="kwh" type="monotone" dataKey="cpu_package_energy_kwh_sum" name="Energy (kWh)" dot={false} stroke="#1f6feb" />
-                    <Line yAxisId="co2" type="monotone" dataKey="estimated_operational_co2e_grams_sum" name="CO₂e (g)" dot={false} stroke="#b7791f" />
-                  </LineChart>
-                </ResponsiveContainer>
-              )}
-            </div>
-          </div>
-
-          <div className="card">
-            <h3>Sessions</h3>
-            <p className="muted small">Click a session to view its energy report.</p>
-            <table>
-              <thead>
-                <tr>
-                  <th>Session</th>
-                  <th>Started</th>
-                  <th>Duration</th>
-                  <th>Energy (J)</th>
-                  <th>Energy (kWh)</th>
-                  <th>Avg / Peak W</th>
-                  <th>CO₂e (g)</th>
-                  <th>Samples</th>
-                </tr>
-              </thead>
-              <tbody>
-                {sessions.map(s => (
-                  <tr key={s.session_id}>
-                    <td className="mono small">
-                      <Link to={`/devices/${encodeURIComponent(id)}/sessions/${encodeURIComponent(s.session_id)}`}>
-                        {s.session_id.slice(0, 8)}…
-                      </Link>
-                    </td>
-                    <td className="small">{fmtDate(s.started_at)}</td>
-                    <td className="small">{fmtDuration(s.duration_seconds)}</td>
-                    <td>{s.total_energy_joules.toFixed(2)}</td>
-                    <td>{s.total_energy_kwh.toFixed(6)}</td>
-                    <td className="small">{s.avg_power_watts.toFixed(2)} / {s.peak_power_watts.toFixed(2)}</td>
-                    <td>{s.total_co2e_grams.toFixed(4)}</td>
-                    <td>{s.sample_count}</td>
-                  </tr>
-                ))}
-                {sessions.length === 0 && (
-                  <tr><td colSpan={8} className="muted">No sessions recorded yet.</td></tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-
-          <div className="card">
-            <h3>Recent measurements</h3>
-            <table>
-              <thead><tr><th>Client timestamp</th><th>Received</th><th>CPU package J</th><th>Watts</th><th>CO₂e (g)</th></tr></thead>
-              <tbody>
-                {rows.map(r => (
-                  <tr key={r.id}>
-                    <td className="small">{fmtDate(r.timestamp)}</td>
-                    <td className="small muted">{fmtDate(r.received_at)}</td>
-                    <td>{r.energy_joules.toFixed(3)}</td>
-                    <td>{r.power_watts.toFixed(2)}</td>
-                    <td>{(r.carbon_emissions * 1000).toFixed(6)}</td>
-                  </tr>
-                ))}
-                {rows.length === 0 && <tr><td colSpan={5} className="muted">No measurements.</td></tr>}
-              </tbody>
-            </table>
-            {cursor && <div style={{ marginTop: 12 }}><button onClick={loadMore}>Load more</button></div>}
+            {peakPoint && <p className="muted small chart-note">Peak avg bucket: {(peakPoint.cpu_package_power_watts_avg ?? 0).toFixed(1)} W at {fmtDate(peakPoint.bucket_start)}. Gaps indicate no measurements received.</p>}
           </div>
         </>
+      )}
+
+      {!loading && !error && tab === "sessions" && (
+        <section className="card table-card">
+          <div className="row-between table-heading"><div><h3>Session history</h3><p className="muted small">Session totals are calculated from measurements in the selected range.</p></div><label className="filter-toggle"><input type="checkbox" checked={hideShort} onChange={(event) => setHideShort(event.target.checked)} />Hide sessions under 30 s</label></div>
+          <div className="table-scroll"><table className="compact-table sessions-table">
+            <thead><tr><th>Started</th><th className="numeric">Duration</th><th className="numeric">Energy (Wh)</th><th className="numeric">Average Power (W)</th><th className="numeric">Peak Power (W)</th><th className="numeric">Estimated CO₂e</th></tr></thead>
+            <tbody>{visibleSessions.map((session) => {
+              const legacy = session.session_id === "legacy";
+              const target = `/devices/${encodeURIComponent(id)}/sessions/${encodeURIComponent(session.session_id)}`;
+              return <tr key={session.session_id} className="clickable-row" onClick={() => navigate(target)} onKeyDown={(event) => { if (event.key === "Enter") navigate(target); }} tabIndex={0}>
+                <td><Link className="session-start" to={target} onClick={(event) => event.stopPropagation()}>{fmtDate(session.started_at)}</Link><div className="row-badges">{legacy && <span className="legacy-badge">Before sessions (legacy)</span>}{session.is_active && <span className="active-session-badge">Active</span>}</div></td>
+                <td className="numeric">{fmtDuration(session.duration_seconds)}</td>
+                <td className="numeric">{(session.total_energy_joules / 3600).toFixed(2)}</td>
+                <td className="numeric">{session.avg_power_watts.toFixed(2)}</td>
+                <td className="numeric">{session.peak_power_watts.toFixed(2)}</td>
+                <td className="numeric">{fmtCO2e(session.total_co2e_grams)}</td>
+              </tr>;
+            })}
+            {visibleSessions.length === 0 && <tr><td colSpan={6} className="empty-table">{sessions.length === 0 ? "No sessions in this reporting range." : "No sessions match the duration filter."}</td></tr>}</tbody>
+          </table></div>
+          {shownSessions.length > 10 && <button className="button-secondary show-more" onClick={() => setShowAllSessions((value) => !value)}>{showAllSessions ? "Show fewer" : `Show all (${shownSessions.length})`}</button>}
+        </section>
+      )}
+
+      {tab === "raw" && (
+        <section className="card table-card">
+          <div className="row-between table-heading"><div><h3>Raw measurements</h3><p className="muted small">Showing retrieved records for {periodLabel.toLowerCase()}. Export includes loaded rows only ({rows.length}).</p></div><div className="row"><button className="button-secondary" onClick={() => setRawRevision((value) => value + 1)}>Refresh data</button><button className="button-secondary" disabled={!rows.length} onClick={() => downloadCsv(rows, device?.device_name || id)}>Export loaded CSV</button></div></div>
+          {rawError && <div className="note error" role="alert">{rawError}</div>}
+          {loadingRaw ? <div className="empty-state">Loading measurements…</div> : <div className="table-scroll"><table className="compact-table raw-table">
+            <thead><tr><th>Timestamp</th><th className="numeric">CPU Package Power (W)</th><th className="numeric">Estimated CO₂e</th></tr></thead>
+            <tbody>{rows.map((row) => {
+              const uploadDelay = new Date(row.received_at).getTime() - new Date(row.timestamp).getTime();
+              return <tr key={row.id}><td>{fmtDate(row.timestamp)}{uploadDelay > 60_000 && <span className="upload-delay">Received {fmtDuration(uploadDelay / 1000)} later</span>}</td><td className="numeric">{row.power_watts.toFixed(2)}</td><td className="numeric">{fmtCO2e(row.carbon_emissions * 1000)}</td></tr>;
+            })}
+            {!rows.length && <tr><td colSpan={3} className="empty-table">No measurements in this range.</td></tr>}</tbody>
+          </table></div>}
+          {cursor && <button className="button-secondary show-more" onClick={() => void loadMore()} disabled={loadingMore}>{loadingMore ? "Loading…" : "Load more"}</button>}
+        </section>
       )}
     </div>
   );

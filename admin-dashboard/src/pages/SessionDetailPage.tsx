@@ -36,7 +36,13 @@ export function SessionDetailPage() {
   const [err, setErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [liveStatus, setLiveStatus] = useState<LiveStatus>("disconnected");
+  const [copyLabel, setCopyLabel] = useState("Copy session ID");
   const refreshing = useRef(false);
+  const measurementsDesc = session?.measurements ?? [];
+  const measurementsAsc = [...measurementsDesc].sort((a, b) => {
+    const t = new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime();
+    return t !== 0 ? t : a.id - b.id;
+  });
 
   const load = useCallback(async (showLoading = false) => {
     if (refreshing.current) return;
@@ -57,11 +63,24 @@ export function SessionDetailPage() {
   useEffect(() => {
     void load(true);
     const disconnect = connectAdminEvents(
-      () => void load(false),
+      (event) => {
+        if (event.device_id === id && event.session_ids?.includes(sid)) void load(false);
+      },
       setLiveStatus,
     );
     return disconnect;
   }, [load]);
+
+  const copySessionId = async () => {
+    try {
+      await navigator.clipboard.writeText(sid);
+      setCopyLabel("Copied");
+      window.setTimeout(() => setCopyLabel("Copy session ID"), 1500);
+    } catch {
+      setCopyLabel("Copy unavailable");
+      window.setTimeout(() => setCopyLabel("Copy session ID"), 1800);
+    }
+  };
 
   return (
     <div className="page">
@@ -72,7 +91,7 @@ export function SessionDetailPage() {
             <Link to={`/devices/${encodeURIComponent(id)}`}>{session?.device_name || id}</Link> / session report
           </p>
           <h2>Session Energy Report</h2>
-          <p className="muted small mono">{sid}</p>
+          <div className="row session-id-row"><p className="muted small mono">{sid}</p><button className="button-secondary copy-button" onClick={() => void copySessionId()}>{copyLabel}</button></div>
         </div>
         <div className="row">
           <span className={"pill " + (liveStatus === "connected" ? "ok" : "idle")}>
@@ -93,7 +112,7 @@ export function SessionDetailPage() {
               <div className="value small">
                 {fmtDate(session.started_at)} → {fmtDate(session.ended_at)}
               </div>
-              <div className="muted small">Duration: {fmtDuration(session.duration_seconds)} ({session.sample_count} samples)</div>
+              <div className="muted small">Duration: {fmtDuration(session.duration_seconds)} ({session.sample_count} samples) {session.is_active && <span className="active-session-badge">Active</span>}</div>
             </div>
             <div className="card stat">
               <div className="label">CPU package energy</div>
