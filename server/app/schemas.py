@@ -1,7 +1,17 @@
-from datetime import datetime
+import math
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+MAX_FUTURE_SKEW_SECONDS = 300
+MIN_TIMESTAMP = datetime(2000, 1, 1, tzinfo=timezone.utc)
+MAX_INTERVAL_SECONDS = 3600.0
+MAX_POWER_WATTS = 100_000.0
+MAX_ENERGY_JOULES = MAX_POWER_WATTS * MAX_INTERVAL_SECONDS
+MAX_EMISSION_FACTOR = 10.0
+REL_TOLERANCE = 1e-6
+ABS_TOLERANCE = 1e-9
 
 
 class MeasurementIn(BaseModel):
@@ -14,13 +24,40 @@ class MeasurementIn(BaseModel):
     department: str = Field(default="", max_length=100)
     location: str = Field(default="", max_length=160)
     timestamp: datetime
-    energy_joules: float
-    interval_seconds: float
-    energy_kwh: float
-    power_watts: float
-    carbon_emissions: float
-    emission_factor: float
+    energy_joules: float = Field(ge=0, le=MAX_ENERGY_JOULES, allow_inf_nan=False)
+    interval_seconds: float = Field(gt=0, le=MAX_INTERVAL_SECONDS, allow_inf_nan=False)
+    energy_kwh: float = Field(ge=0, allow_inf_nan=False)
+    power_watts: float = Field(ge=0, le=MAX_POWER_WATTS, allow_inf_nan=False)
+    carbon_emissions: float = Field(ge=0, allow_inf_nan=False)
+    emission_factor: float = Field(ge=0, le=MAX_EMISSION_FACTOR, allow_inf_nan=False)
     sync_status: Optional[str] = None
+
+    @field_validator("timestamp")
+    @classmethod
+    def validate_timestamp(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("timestamp must include a timezone")
+        if value < MIN_TIMESTAMP:
+            raise ValueError("timestamp is too old")
+        if value > datetime.now(timezone.utc) + timedelta(seconds=MAX_FUTURE_SKEW_SECONDS):
+            raise ValueError("timestamp is too far in the future")
+        return value
+
+    @model_validator(mode="after")
+    def validate_physical_consistency(self) -> "MeasurementIn":
+        expected_kwh = self.energy_joules / 3_600_000.0
+        if not math.isclose(self.energy_kwh, expected_kwh, rel_tol=REL_TOLERANCE, abs_tol=ABS_TOLERANCE):
+            raise ValueError("energy_kwh does not match energy_joules")
+
+        expected_power = self.energy_joules / self.interval_seconds
+        if not math.isclose(self.power_watts, expected_power, rel_tol=REL_TOLERANCE, abs_tol=ABS_TOLERANCE):
+            raise ValueError("power_watts does not match energy_joules and interval_seconds")
+
+        expected_carbon = self.energy_kwh * self.emission_factor
+        if not math.isclose(self.carbon_emissions, expected_carbon, rel_tol=REL_TOLERANCE, abs_tol=ABS_TOLERANCE):
+            raise ValueError("carbon_emissions does not match energy_kwh and emission_factor")
+
+        return self
 
 
 class IngestRequest(BaseModel):

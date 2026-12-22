@@ -13,6 +13,12 @@ Copy-Item .env.example .env
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
+Database schema is managed by Alembic and upgraded automatically when the app starts. For an explicit upgrade:
+```powershell
+cd server
+.\.venv\Scripts\python.exe -m alembic upgrade head
+```
+
 ## Env
 - `GREENCOMPUTE_DATABASE_URL` - PostgreSQL DSN (do not expose DB port to LAN)
 - `GREENCOMPUTE_ADMIN_API_KEY` - strong random key (admin only)

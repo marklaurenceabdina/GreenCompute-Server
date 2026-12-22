@@ -5,38 +5,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from sqlalchemy import inspect, text
-
 from .config import settings
-from .db import Base, engine
+from .migrations import upgrade_db
 from .routers import ingest, admin
 
-Base.metadata.create_all(bind=engine)
-
-
-def _ensure_session_id_column() -> None:
-    insp = inspect(engine)
-    if "measurements" not in insp.get_table_names():
-        return
-    cols = {c["name"] for c in insp.get_columns("measurements")}
-    if "session_id" not in cols:
-        with engine.begin() as conn:
-            conn.execute(text("ALTER TABLE measurements ADD COLUMN session_id VARCHAR(64) NOT NULL DEFAULT ''"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_measurements_session_id ON measurements (session_id)"))
-
-
-def _ensure_device_metadata_updated_at_column() -> None:
-    insp = inspect(engine)
-    if "devices" not in insp.get_table_names():
-        return
-    cols = {c["name"] for c in insp.get_columns("devices")}
-    if "metadata_updated_at" not in cols:
-        with engine.begin() as conn:
-            conn.execute(text("ALTER TABLE devices ADD COLUMN metadata_updated_at TIMESTAMPTZ"))
-
-
-_ensure_session_id_column()
-_ensure_device_metadata_updated_at_column()
+upgrade_db()
 
 app = FastAPI(title="GreenCompute Central Server", version="0.1.0")
 app.add_middleware(

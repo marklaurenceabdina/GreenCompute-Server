@@ -11,9 +11,10 @@ from .db import Base
 
 class Device(Base):
     __tablename__ = "devices"
+    __table_args__ = (UniqueConstraint("device_id", name="uq_devices_device_id"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    device_id: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    device_id: Mapped[str] = mapped_column(String(128), index=True)
     device_name: Mapped[str] = mapped_column(String(100), default="")
     pc_group: Mapped[str] = mapped_column(String(100), default="")
     department: Mapped[str] = mapped_column(String(100), default="")
