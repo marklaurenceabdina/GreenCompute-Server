@@ -9,6 +9,8 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { useChartColors } from "../hooks/useChartColors";
+import { useCrumbLabel } from "../context/CrumbContext";
 import { getDeviceRangeSummary, getDevices, getMeasurements, getSessions, getTimeseries } from "../api/endpoints";
 import { connectAdminEvents, type LiveStatus, type MeasurementsUpdatedEvent } from "../api/events";
 import type { Device, DeviceRangeSummary, Measurement, SessionSummary, TimeseriesPoint } from "../api/types";
@@ -16,7 +18,7 @@ import type { Device, DeviceRangeSummary, Measurement, SessionSummary, Timeserie
 type Range = "24h" | "7d" | "30d";
 type Tab = "overview" | "sessions" | "raw";
 type Cursor = { before_timestamp: string; before_id: number } | null;
-type ChartPoint = TimeseriesPoint & { time_ms: number; energy_wh: number; gap?: boolean };
+type ChartPoint = TimeseriesPoint & { time_ms: number; energy_wh: number | null; gap?: boolean };
 
 const RANGE_MS: Record<Range, number> = { "24h": 24 * 60 * 60_000, "7d": 7 * 24 * 60 * 60_000, "30d": 30 * 24 * 60 * 60_000 };
 const RANGE_LABEL: Record<Range, string> = { "24h": "Last 24 hours", "7d": "Last 7 days", "30d": "Last 30 days" };
@@ -104,14 +106,14 @@ function deviceStatus(device: Device | null, now: number) {
   return "offline";
 }
 
-function EnergyTooltip({ active, payload, label, metric }: { active?: boolean; payload?: Array<{ payload?: ChartPoint }>; label?: string | number; metric?: "energy" | "power" }) {
+function EnergyTooltip({ active, payload, label }: { active?: boolean; payload?: Array<{ payload?: ChartPoint }>; label?: string | number }) {
   const point = payload?.[0]?.payload;
-  if (!active || !point || point.gap) return null;
+  if (!active || !point || point.gap || point.energy_wh == null) return null;
   const time = typeof label === "number" ? label : point.time_ms;
   return (
     <div className="chart-tooltip">
       <strong>{fmtDate(new Date(time).toISOString())}</strong>
-      <span>{metric === "power" ? `${point.cpu_package_power_watts_avg.toFixed(2)} W average power` : `${point.energy_wh.toFixed(3)} Wh CPU package energy`}</span>
+      <span>{point.energy_wh.toFixed(3)} Wh CPU package energy</span>
       <span>{fmtCO2e(point.estimated_operational_co2e_grams_sum)} estimated CO2e</span>
       <span>{point.sample_count.toLocaleString()} measurements</span>
     </div>
@@ -134,6 +136,7 @@ function downloadCsv(rows: Measurement[], deviceName: string) {
 export function DeviceDetailPage() {
   const { deviceId = "" } = useParams();
   const id = decodeURIComponent(deviceId);
+  const chartColors = useChartColors();
   const navigate = useNavigate();
   const [device, setDevice] = useState<Device | null>(null);
   const [latestMeasurement, setLatestMeasurement] = useState<Measurement | null>(null);
@@ -159,7 +162,7 @@ export function DeviceDetailPage() {
   const [rawRevision, setRawRevision] = useState(0);
   const [updatedAt, setUpdatedAt] = useState<number | null>(null);
   const [bucketMode, setBucketMode] = useState<"auto" | "hour" | "day">("auto");
-  const [chartMetric, setChartMetric] = useState<"energy" | "power">("energy");
+  const [chartScale, setChartScale] = useState<"average" | "peak">("average");
   const requestId = useRef(0);
   const rawRequestId = useRef(0);
   const deviceGeneration = useRef(0);
@@ -182,9 +185,10 @@ export function DeviceDetailPage() {
   activeBucket.current = bucket;
   activeTab.current = tab;
 
+  useCrumbLabel(device?.device_name);
   const status = deviceStatus(device, now);
-  const isOffline = status === "offline";
-  const liveEnabled = live && !isOffline;
+  const isReporting = status === "reporting";
+  const liveEnabled = live && isReporting;
   const updatedLabel = updatedAt ? (Math.max(0, Math.floor((now - updatedAt) / 1000)) < 5 ? "just now" : relativeTime(new Date(updatedAt).toISOString(), now)) : "-";
 
   const drainMeasurements = useCallback(async (watermark = 0) => {
@@ -326,8 +330,8 @@ export function DeviceDetailPage() {
   }, [id, drainMeasurements]);
 
   useEffect(() => {
-    if (isOffline && live) setLive(false);
-  }, [isOffline, live]);
+    if (!isReporting && live) setLive(false);
+  }, [isReporting, live]);
 
   useEffect(() => {
     if (!liveEnabled) {
@@ -473,13 +477,13 @@ export function DeviceDetailPage() {
       energy_wh: point.cpu_package_energy_joules_sum / 3600,
     })).filter((point) => Number.isFinite(point.time_ms)).sort((a, b) => a.time_ms - b.time_ms);
     if (base.length < 2) return base;
-    const gapMs = (BUCKET_MS[bucket] ?? 60 * 60_000) * 1.5;
+    const gapMs = (BUCKET_MS[bucket] ?? 60 * 60_000) * 2;
     const out: ChartPoint[] = [];
     for (let i = 0; i < base.length; i += 1) {
       out.push(base[i]);
       const next = base[i + 1];
       if (next && next.time_ms - base[i].time_ms > gapMs) {
-        out.push({ ...base[i], time_ms: base[i].time_ms + (BUCKET_MS[bucket] ?? 60 * 60_000), energy_wh: Number.NaN, gap: true });
+        out.push({ ...base[i], time_ms: base[i].time_ms + (BUCKET_MS[bucket] ?? 60 * 60_000), energy_wh: null, gap: true });
       }
     }
     return out;
@@ -495,6 +499,10 @@ export function DeviceDetailPage() {
   const peakPoint = series.reduce<TimeseriesPoint | null>((best, point) => !best || point.cpu_package_power_watts_avg > best.cpu_package_power_watts_avg ? point : best, null);
   const latestAge = latestMeasurement ? relativeTime(latestMeasurement.timestamp, now) : "no readings";
   const latestLabel = latestMeasurement ? `${latestMeasurement.power_watts.toFixed(2)} W · ${latestAge}` : "No readings";
+  const validWh = chartData.filter((p): p is ChartPoint & { energy_wh: number } => !p.gap && p.energy_wh != null && Number.isFinite(p.energy_wh)).map(p => p.energy_wh).sort((a,b)=>a-b);
+  const chartCap = chartScale === "average" && validWh.length > 2 ? Math.max(...validWh.slice(0, Math.ceil(validWh.length * 0.9)), validWh[0] + 0.1) : "auto";
+  const axisTimes = chartData.filter(p => !p.gap).map(p => p.time_ms);
+  const axisTicks = axisTimes.length <= 6 ? axisTimes : Array.from({ length: 6 }, (_, index) => axisTimes[Math.round(index * (axisTimes.length - 1) / 5)]);
   const latestFresh = !!latestMeasurement && (now - new Date(latestMeasurement.timestamp).getTime()) <= 5 * 60_000;
   const noDataInRange = !loading && !error && (summary?.measurement_count ?? 0) === 0;
 
@@ -502,7 +510,6 @@ export function DeviceDetailPage() {
     <div className="page device-detail">
       <div className="page-head device-page-head">
         <div className="device-head-main">
-          <p className="muted small breadcrumb"><Link to="/devices">Devices</Link> / {device?.device_name || "Device detail"}</p>
           <div className="device-title-row"><h2>{device?.device_name || id}</h2><span className={`status-badge ${status}`}>{status === "reporting" ? "Reporting" : status === "delayed" ? "Delayed" : "Offline"}</span><span className="muted small status-seen">Last seen {relativeTime(device?.last_seen_at, now)}</span></div>
           <div className="device-subline">
             <span className="id-chip" title={id}><span className="mono">{id}</span><button className="copy-button" onClick={() => void copyDeviceId()} aria-label="Copy device ID">{copyMessage || "Copy"}</button></span>
@@ -515,8 +522,8 @@ export function DeviceDetailPage() {
           <div className="range-control" aria-label="Reporting range">
             {(["24h", "7d", "30d"] as Range[]).map((option) => <button key={option} type="button" className={range === option ? "selected" : ""} onClick={() => setRange(option)}>{option === "24h" ? "24 hours" : option === "7d" ? "7 days" : "30 days"}</button>)}
           </div>
-          <label className={`live-toggle ${isOffline ? "disabled" : ""}`} title={isOffline ? "Device is offline" : (liveStatus === "connected" ? "Live updates connected" : "Live updates disconnected")}>
-            <button type="button" role="switch" aria-checked={liveEnabled} aria-label="Live updates" className={`switch ${liveEnabled ? "on" : ""}`} disabled={isOffline} onClick={() => setLive((v) => !v)}><span className="switch-thumb" /></button>
+          <label className={`live-toggle ${!isReporting ? "disabled" : ""}`} title={!isReporting ? "Device is not reporting" : (liveStatus === "connected" ? "Live updates connected" : "Live updates disconnected")}>
+            <button type="button" role="switch" aria-checked={liveEnabled} aria-label="Live updates" className={`switch ${liveEnabled ? "on" : ""}`} disabled={!isReporting} onClick={() => setLive((v) => !v)}><span className="switch-thumb" /></button>
             <span className={liveEnabled && liveStatus === "connected" ? "live-indicator active" : "live-indicator"} />Live
           </label>
           <span className="muted small updated-at">Updated {updatedLabel}</span>
@@ -545,15 +552,14 @@ export function DeviceDetailPage() {
           </div>
           <div className="card chart-card">
             <div className="row-between chart-heading">
-              <div><h3>CPU package {chartMetric === "energy" ? "energy" : "power"}</h3><p className="muted small">Energy is CPU package energy measured via RAPL; not whole-system wall power.</p></div>
+              <div><h3>CPU package energy</h3><p className="muted small">Energy is CPU package energy measured via RAPL; not whole-system wall power.</p></div>
               <div className="row chart-controls">
                 <span className={`live-reading ${latestFresh ? "fresh" : "stale"}`} title={latestMeasurement ? `Latest reading ${fmtDate(latestMeasurement.timestamp)}` : "No readings"}>Latest {latestLabel}</span>
-                <div className="seg small-seg" role="group" aria-label="Chart metric">
-                  <button type="button" className={chartMetric === "energy" ? "on" : ""} onClick={() => setChartMetric("energy")}>Energy</button>
-                  <button type="button" className={chartMetric === "power" ? "on" : ""} onClick={() => setChartMetric("power")}>Avg power</button>
+                <div className="seg small-seg" role="group" aria-label="Chart scale">
+                  <button type="button" className={chartScale === "average" ? "on" : ""} onClick={() => setChartScale("average")}>Average</button>
+                  <button type="button" className={chartScale === "peak" ? "on" : ""} onClick={() => setChartScale("peak")}>Peak</button>
                 </div>
-                <select className="bucket-select" value={bucketMode} onChange={(e) => setBucketMode(e.target.value as "auto" | "hour" | "day")} aria-label="Bucket size">
-                  <option value="auto">Auto bucket</option>
+                <select className="bucket-select" value={bucket} onChange={(e) => setBucketMode(e.target.value as "hour" | "day")} aria-label="Bucket size">
                   <option value="hour">Per hour</option>
                   <option value="day">Per day</option>
                 </select>
@@ -563,17 +569,17 @@ export function DeviceDetailPage() {
               {chartData.filter(p => !p.gap).length === 0 ? <div className="empty-state">No measurements in this reporting range.</div> : (
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart data={chartData} margin={{ top: 8, right: 14, left: 0, bottom: 0 }}>
-                    <defs><linearGradient id="energyFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#2f7d4f" stopOpacity={0.24} /><stop offset="95%" stopColor="#2f7d4f" stopOpacity={0.02} /></linearGradient></defs>
-                    <CartesianGrid vertical={false} stroke="#e8eee9" strokeDasharray="3 4" />
-                    <XAxis dataKey="time_ms" type="number" scale="time" domain={chartData.length === 1 ? [chartData[0].time_ms - (BUCKET_MS[bucket] ?? 3600000), chartData[0].time_ms + (BUCKET_MS[bucket] ?? 3600000)] : ["dataMin", "dataMax"]} tickCount={6} minTickGap={24} tickFormatter={(value: number) => new Date(value).toLocaleString([], { month: "short", day: "numeric", hour: bucket === "day" ? undefined : "numeric" })} tick={{ fontSize: 11, fill: "#62756a" }} />
-                    <YAxis tick={{ fontSize: 11, fill: "#62756a" }} width={60} tickFormatter={(value: number) => `${Number(value).toFixed(chartMetric === "energy" ? 2 : 1)}`} label={{ value: chartMetric === "energy" ? "Wh" : "W", angle: -90, position: "insideLeft", fill: "#62756a", fontSize: 11 }} />
-                    <Tooltip content={<EnergyTooltip metric={chartMetric} />} />
-                    <Area type="monotone" dataKey={chartMetric === "energy" ? "energy_wh" : "cpu_package_power_watts_avg"} name={chartMetric === "energy" ? "CPU package energy" : "Average power"} stroke="#2f7d4f" strokeWidth={2} fill="url(#energyFill)" activeDot={{ r: 4 }} dot={chartData.filter(p=>!p.gap).length === 1 ? { r: 3, fill: "#2f7d4f" } : false} connectNulls={false} />
+                    <defs><linearGradient id="energyFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={chartColors.series1} stopOpacity={0.24} /><stop offset="95%" stopColor={chartColors.series1} stopOpacity={0.02} /></linearGradient></defs>
+                    <CartesianGrid vertical={false} stroke={chartColors.grid} strokeDasharray="3 4" />
+                    <XAxis dataKey="time_ms" type="number" scale="time" domain={chartData.length === 1 ? [chartData[0].time_ms - (BUCKET_MS[bucket] ?? 3600000), chartData[0].time_ms + (BUCKET_MS[bucket] ?? 3600000)] : ["dataMin", "dataMax"]} ticks={axisTicks} interval={0} tickFormatter={(value: number) => new Date(value).toLocaleString([], { month: "short", day: "numeric", hour: bucket === "day" ? undefined : "numeric" })} tick={{ fontSize: 11, fill: chartColors.tick }} />
+                    <YAxis tick={{ fontSize: 11, fill: chartColors.tick }} width={60} tickFormatter={(value: number) => `${Number(value).toFixed(2)}`} domain={chartScale === "average" ? [0, chartCap] : [0, "auto"]} allowDataOverflow={chartScale === "average"} label={{ value: "Wh", angle: -90, position: "insideLeft", fill: chartColors.tick, fontSize: 11 }} />
+                    <Tooltip content={<EnergyTooltip />} />
+                    <Area type="monotone" dataKey="energy_wh" name="CPU package energy" stroke={chartColors.series1} strokeWidth={2} fill="url(#energyFill)" activeDot={{ r: 4 }} dot={chartData.filter(p=>!p.gap).length === 1 ? { r: 3, fill: chartColors.series1 } : false} connectNulls={false} />
                   </AreaChart>
                 </ResponsiveContainer>
               )}
             </div>
-            {peakPoint && <p className="muted small chart-note">Peak avg bucket: {(peakPoint.cpu_package_power_watts_avg ?? 0).toFixed(1)} W at {fmtDate(peakPoint.bucket_start)}. Gaps indicate no measurements received.</p>}
+            {peakPoint && <p className="muted small chart-note">Peak {(peakPoint.cpu_package_energy_joules_sum / 3600).toFixed(2)} Wh ({peakPoint.cpu_package_power_watts_avg.toFixed(1)} W avg) at {fmtDate(peakPoint.bucket_start)}. Gaps indicate no measurements received.</p>}
           </div>
         </>
       )}

@@ -1,10 +1,6 @@
 export function fmtWh(wh: number) {
   if (!Number.isFinite(wh)) return "-";
-  const abs = Math.abs(wh);
-  if (abs === 0) return "0 Wh";
-  if (abs >= 1000) return (wh / 1000).toFixed(2) + " kWh";
-  if (abs < 10) return wh.toFixed(2) + " Wh";
-  return wh.toFixed(2) + " Wh";
+  return wh.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " Wh";
 }
 
 export function fmtGrams(g: number) {

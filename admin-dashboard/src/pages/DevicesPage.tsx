@@ -62,7 +62,7 @@ export function DevicesPage() {
       const fp = { q: filters.q || undefined, department: filters.department, pc_group: filters.pc_group, location: filters.location, status: filters.status, from: range.from, to: range.to };
       const [res, base, sum, ts, opt] = await Promise.all([queryDevices({ ...fp, sort, order, limit, offset }), queryDevices({ from: range.from, to: range.to, limit: 200, offset: 0, sort: "name", order: "asc" }), getSummary(fp), getTimeseries({ ...fp, bucket: filters.preset === "24h" ? "hour" : "day" }), options ? Promise.resolve(options) : getDeviceFilterOptions()]);
       setData({ items: res.items, total: res.total }); setAllDevices(base.items); setSummary(sum); setTimeseries(ts); if (!options) setOptions(opt);
-    } catch (e: any) { setErr(e?.message || "Failed to load"); }
+    } catch (e: unknown) { setErr(e instanceof Error ? e.message : "Failed to load"); }
     finally { setLoading(false); }
   }, [filters, sort, order, offset, limit, options]);
 
@@ -72,9 +72,9 @@ export function DevicesPage() {
   const facetCounts = useMemo(() => ({ department: optsFor("department", allDevices, filters), pc_group: optsFor("pc_group", allDevices, filters), location: optsFor("location", allDevices, filters), status: statusOpts(allDevices, filters) }), [allDevices, filters]);
 
   const exportCsv = () => {
-    const rows = data.items.map(d => ({ device_name: d.device_name, device_id: d.device_id, department: d.department, pc_group: d.pc_group, location: d.location, status: d.status, last_seen_at: d.last_seen_at || "", latest_measurement_at: d.latest_measurement_at || "", energy_kwh: d.total_cpu_package_energy_kwh ?? 0, co2e_g: d.total_estimated_operational_co2e_grams ?? 0, avg_power_watts: d.avg_power_watts ?? 0, measurement_count: d.measurement_count ?? 0 }));
+    const rows = data.items.map(d => ({ device_name: d.device_name, device_id: d.device_id, department: d.department, pc_group: d.pc_group, location: d.location, status: d.status, last_seen_at: d.last_seen_at || "", latest_measurement_at: d.latest_measurement_at || "", energy_wh: (d.total_cpu_package_energy_joules ?? 0) / 3600, co2e_g: d.total_estimated_operational_co2e_grams ?? 0, avg_power_watts: d.avg_power_watts ?? 0, measurement_count: d.measurement_count ?? 0 }));
     downloadText(`greencompute-devices-${new Date().toISOString().slice(0,19).replace(/[:T]/g,"-")}.csv`, toCsv(rows, [
-      {key:"device_name",label:"Device Name"},{key:"device_id",label:"Device ID"},{key:"department",label:"Department"},{key:"pc_group",label:"PC Group"},{key:"location",label:"Location"},{key:"status",label:"Status"},{key:"last_seen_at",label:"Last Seen"},{key:"latest_measurement_at",label:"Latest Measurement"},{key:"energy_kwh",label:"CPU Package Energy (kWh)"},{key:"co2e_g",label:"Estimated Operational CO2e (g)"},{key:"avg_power_watts",label:"Average Power (W)"},{key:"measurement_count",label:"Measurement Count"},
+      {key:"device_name",label:"Device Name"},{key:"device_id",label:"Device ID"},{key:"department",label:"Department"},{key:"pc_group",label:"PC Group"},{key:"location",label:"Location"},{key:"status",label:"Status"},{key:"last_seen_at",label:"Last Seen"},{key:"latest_measurement_at",label:"Latest Measurement"},{key:"energy_wh",label:"CPU Package Energy (Wh)"},{key:"co2e_g",label:"Estimated Operational CO2e (g)"},{key:"avg_power_watts",label:"Average Power (W)"},{key:"measurement_count",label:"Measurement Count"},
     ]));
   };
 

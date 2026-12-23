@@ -11,8 +11,10 @@ import {
   YAxis,
 } from "recharts";
 import { getSessionDetail } from "../api/endpoints";
+import { useChartColors } from "../hooks/useChartColors";
 import { connectAdminEvents, type LiveStatus } from "../api/events";
 import type { SessionDetail } from "../api/types";
+import { fmtWh } from "../lib/format";
 
 function fmtDate(s: string | null) {
   return s ? new Date(s).toLocaleString() : "—";
@@ -29,6 +31,7 @@ function fmtDuration(seconds: number) {
 }
 
 export function SessionDetailPage() {
+  const chartColors = useChartColors();
   const { deviceId = "", sessionId = "" } = useParams();
   const id = decodeURIComponent(deviceId);
   const sid = decodeURIComponent(sessionId);
@@ -52,8 +55,8 @@ export function SessionDetailPage() {
     try {
       const data = await getSessionDetail(id, sid);
       setSession(data);
-    } catch (e: any) {
-      setErr(e?.message || "Failed to load session report");
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : "Failed to load session report");
     } finally {
       refreshing.current = false;
       setLoading(false);
@@ -116,8 +119,8 @@ export function SessionDetailPage() {
             </div>
             <div className="card stat">
               <div className="label">CPU package energy</div>
-              <div className="value">{session.total_energy_joules.toFixed(2)} J</div>
-              <div className="muted small">{session.total_energy_kwh.toFixed(6)} kWh (RAPL only)</div>
+              <div className="value">{fmtWh(session.total_energy_joules / 3600)}</div>
+              <div className="muted small">{session.total_energy_joules.toFixed(2)} J (RAPL only)</div>
             </div>
             <div className="card stat">
               <div className="label">Power (avg / peak)</div>
@@ -140,12 +143,12 @@ export function SessionDetailPage() {
               ) : (
                 <ResponsiveContainer>
                   <LineChart data={session.measurements}>
-                    <CartesianGrid strokeDasharray="3 3" />
-                    <XAxis dataKey="timestamp" tickFormatter={(v) => new Date(v).toLocaleTimeString()} minTickGap={30} />
-                    <YAxis />
-                    <Tooltip labelFormatter={(v) => new Date(String(v)).toLocaleString()} />
-                    <Legend />
-                    <Line type="monotone" dataKey="power_watts" name="Power (W)" dot={false} stroke="#2f7d4f" />
+                    <CartesianGrid strokeDasharray="3 3" stroke={chartColors.grid} />
+                    <XAxis dataKey="timestamp" tickFormatter={(v) => new Date(v).toLocaleTimeString()} minTickGap={30} tick={{ fontSize: 11, fill: chartColors.tick }} />
+                    <YAxis tick={{ fontSize: 11, fill: chartColors.tick }} />
+                    <Tooltip cursor={{ stroke: chartColors.grid }} labelFormatter={(v) => new Date(String(v)).toLocaleString()} contentStyle={{ background: chartColors.tooltipBg, border: `1px solid ${chartColors.tooltipBorder}`, borderRadius: 8, color: chartColors.text, fontSize: 12 }} />
+                    <Legend wrapperStyle={{ color: chartColors.muted, fontSize: 12 }} />
+                    <Line type="monotone" dataKey="power_watts" name="Power (W)" dot={false} stroke={chartColors.series1} />
                   </LineChart>
                 </ResponsiveContainer>
               )}
@@ -153,19 +156,19 @@ export function SessionDetailPage() {
           </div>
 
           <div className="card">
-            <h3>Interval energy during session (J)</h3>
+            <h3>Interval energy during session (Wh)</h3>
             <div style={{ width: "100%", height: 260 }}>
               {session.measurements.length === 0 ? (
                 <div className="muted">No measurements in this session.</div>
               ) : (
                 <ResponsiveContainer>
-                  <LineChart data={session.measurements}>
-                    <CartesianGrid strokeDasharray="3 3" />
-                    <XAxis dataKey="timestamp" tickFormatter={(v) => new Date(v).toLocaleTimeString()} minTickGap={30} />
-                    <YAxis />
-                    <Tooltip labelFormatter={(v) => new Date(String(v)).toLocaleString()} />
-                    <Legend />
-                    <Line type="monotone" dataKey="energy_joules" name="Energy (J)" dot={false} stroke="#1f6feb" />
+                  <LineChart data={session.measurements.map((m) => ({ ...m, energy_wh: m.energy_joules / 3600 }))}>
+                    <CartesianGrid strokeDasharray="3 3" stroke={chartColors.grid} />
+                    <XAxis dataKey="timestamp" tickFormatter={(v) => new Date(v).toLocaleTimeString()} minTickGap={30} tick={{ fontSize: 11, fill: chartColors.tick }} />
+                    <YAxis tick={{ fontSize: 11, fill: chartColors.tick }} />
+                    <Tooltip cursor={{ stroke: chartColors.grid }} labelFormatter={(v) => new Date(String(v)).toLocaleString()} formatter={(value: number | string) => [fmtWh(Number(value)), "Energy"]} contentStyle={{ background: chartColors.tooltipBg, border: `1px solid ${chartColors.tooltipBorder}`, borderRadius: 8, color: chartColors.text, fontSize: 12 }} />
+                    <Legend wrapperStyle={{ color: chartColors.muted, fontSize: 12 }} />
+                    <Line type="monotone" dataKey="energy_wh" name="Energy (Wh)" dot={false} stroke={chartColors.series2} />
                   </LineChart>
                 </ResponsiveContainer>
               )}

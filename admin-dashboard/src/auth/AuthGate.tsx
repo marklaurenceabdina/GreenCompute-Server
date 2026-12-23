@@ -21,9 +21,9 @@ export function AuthGate({ onAuthed }: { onAuthed: () => void }) {
       setApiKey(trimmed);
       await getSummary();
       onAuthed();
-    } catch (e: any) {
+    } catch (e: unknown) {
       clearApiKey();
-      const msg = e?.message || "";
+      const msg = e instanceof Error ? e.message : "";
       if (msg.toLowerCase().includes("unauthorized") || msg.includes("401") || msg.includes("403")) {
         setErr("That key wasn't accepted. Check it and try again.");
       } else {

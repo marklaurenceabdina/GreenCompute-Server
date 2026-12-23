@@ -5,6 +5,7 @@ import { getDeviceFilterOptions, getSummary, getTimeseries, queryDevices } from 
 import { connectAdminEvents, type LiveStatus } from "../api/events";
 import type { Device, DeviceFilterOptions, Summary, TimeseriesPoint } from "../api/types";
 import { FilterBar } from "../components/FilterBar";
+import { useChartColors } from "../hooks/useChartColors";
 import { ReportView } from "../components/ReportView";
 import { downloadText, filtersToSearchParams, fmtRangeLabel, parseFilters, resolveRange, toCsv } from "../lib/filters";
 import { ago, fmtDate, fmtGrams, fmtWh } from "../lib/format";
@@ -33,6 +34,7 @@ function statusOpts(base: Device[], f: ReturnType<typeof parseFilters>): Opt[] {
 }
 
 export function OverviewPage() {
+  const chartColors = useChartColors();
   const [sp, setSp] = useSearchParams();
   const filters = useMemo(() => parseFilters(sp), [sp]);
   const [summary, setSummary] = useState<Summary | null>(null);
@@ -63,7 +65,7 @@ export function OverviewPage() {
       const baseFp = { from: range.from, to: range.to };
       const [s, d, base, ts, opt] = await Promise.all([getSummary(fp), queryDevices({ ...fp, limit: 200, offset: 0, sort: "energy", order: "desc" }), queryDevices({ ...baseFp, limit: 200, offset: 0, sort: "name", order: "asc" }), getTimeseries({ ...fp, bucket: filters.preset === "24h" ? "hour" : "day" }), options ? Promise.resolve(options) : getDeviceFilterOptions()]);
       setSummary(s); setDevices(d.items); setAllDevices(base.items); setTimeseries(ts); if (!options) setOptions(opt); setUpdatedAt(Date.now());
-    } catch (e: any) { setErr(e?.message || "Failed to load"); }
+    } catch (e: unknown) { setErr(e instanceof Error ? e.message : "Failed to load"); }
     finally { refreshing.current = false; setLoading(false); }
   }, [filters, options, range]);
 
@@ -75,9 +77,9 @@ export function OverviewPage() {
   const facetCounts = useMemo(() => ({ department: optsFor("department", allDevices, filters), pc_group: optsFor("pc_group", allDevices, filters), location: optsFor("location", allDevices, filters), status: statusOpts(allDevices, filters) }), [allDevices, filters]);
 
   const exportCsv = () => {
-    const rows = devices.map(d => ({ device_name: d.device_name, device_id: d.device_id, department: d.department, pc_group: d.pc_group, location: d.location, status: d.status, last_seen_at: d.last_seen_at || "", latest_measurement_at: d.latest_measurement_at || "", energy_kwh: d.total_cpu_package_energy_kwh ?? 0, co2e_g: d.total_estimated_operational_co2e_grams ?? 0, avg_power_watts: d.avg_power_watts ?? 0, measurement_count: d.measurement_count ?? 0 }));
+    const rows = devices.map(d => ({ device_name: d.device_name, device_id: d.device_id, department: d.department, pc_group: d.pc_group, location: d.location, status: d.status, last_seen_at: d.last_seen_at || "", latest_measurement_at: d.latest_measurement_at || "", energy_wh: (d.total_cpu_package_energy_joules ?? 0) / 3600, co2e_g: d.total_estimated_operational_co2e_grams ?? 0, avg_power_watts: d.avg_power_watts ?? 0, measurement_count: d.measurement_count ?? 0 }));
     downloadText(`greencompute-overview-${new Date().toISOString().slice(0,19).replace(/[:T]/g,"-")}.csv`, toCsv(rows, [
-      {key:"device_name",label:"Device Name"},{key:"device_id",label:"Device ID"},{key:"department",label:"Department"},{key:"pc_group",label:"PC Group"},{key:"location",label:"Location"},{key:"status",label:"Status"},{key:"last_seen_at",label:"Last Seen"},{key:"latest_measurement_at",label:"Latest Measurement"},{key:"energy_kwh",label:"CPU Package Energy (kWh)"},{key:"co2e_g",label:"Estimated Operational CO2e (g)"},{key:"avg_power_watts",label:"Average Power (W)"},{key:"measurement_count",label:"Measurement Count"},
+      {key:"device_name",label:"Device Name"},{key:"device_id",label:"Device ID"},{key:"department",label:"Department"},{key:"pc_group",label:"PC Group"},{key:"location",label:"Location"},{key:"status",label:"Status"},{key:"last_seen_at",label:"Last Seen"},{key:"latest_measurement_at",label:"Latest Measurement"},{key:"energy_wh",label:"CPU Package Energy (Wh)"},{key:"co2e_g",label:"Estimated Operational CO2e (g)"},{key:"avg_power_watts",label:"Average Power (W)"},{key:"measurement_count",label:"Measurement Count"},
     ]));
   };
 
@@ -131,11 +133,11 @@ export function OverviewPage() {
           {chartData.length === 0 ? <div className="empty-state small-empty">No measurements in this range.</div> : (
             <div className="chart-wrap"><ResponsiveContainer width="100%" height="100%">
               <BarChart data={chartData} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-                <CartesianGrid vertical={false} stroke="#e8eee9" strokeDasharray="3 4" />
-                <XAxis dataKey="day" tickLine={false} tick={{ fontSize: 11, fill: "#62756a" }} minTickGap={24} tickFormatter={(d) => new Date(d).toLocaleDateString([], { weekday: "short", day: "numeric" })} />
-                <YAxis tick={{ fontSize: 11, fill: "#62756a" }} width={64} tickFormatter={(v:number)=> { const n = Number(v); if (n === 0) return "0"; if (Math.abs(n) < 1) return n.toFixed(2); if (Math.abs(n) < 10) return n.toFixed(1); return n.toFixed(0); }} />
-                <Tooltip cursor={{ fill: "rgba(47,125,82,.08)" }} formatter={(v: number) => [fmtWh(Number(v)), "CPU package energy"]} labelFormatter={(d) => new Date(d).toLocaleDateString([], { weekday: "long", month: "short", day: "numeric" })} />
-                <Bar dataKey="wh" name="Energy" fill="#2f7d52" radius={[6,6,0,0]} maxBarSize={56} />
+                <CartesianGrid vertical={false} stroke={chartColors.grid} strokeDasharray="3 4" />
+                <XAxis dataKey="day" tickLine={false} tick={{ fontSize: 11, fill: chartColors.tick }} minTickGap={24} tickFormatter={(d) => new Date(d).toLocaleDateString([], { weekday: "short", day: "numeric" })} />
+                <YAxis tick={{ fontSize: 11, fill: chartColors.tick }} width={64} tickFormatter={(v:number)=> { const n = Number(v); if (n === 0) return "0"; if (Math.abs(n) < 1) return n.toFixed(2); if (Math.abs(n) < 10) return n.toFixed(1); return n.toFixed(0); }} />
+                <Tooltip cursor={{ fill: chartColors.cursor }} formatter={(v: number) => [fmtWh(Number(v)), "CPU package energy"]} labelFormatter={(d) => new Date(d).toLocaleDateString([], { weekday: "long", month: "short", day: "numeric" })} contentStyle={{ background: chartColors.tooltipBg, border: `1px solid ${chartColors.tooltipBorder}`, borderRadius: 8, color: chartColors.text, fontSize: 12 }} />
+                <Bar dataKey="wh" name="Energy" fill={chartColors.series1} radius={[6,6,0,0]} maxBarSize={56} />
               </BarChart>
             </ResponsiveContainer></div>
           )}
