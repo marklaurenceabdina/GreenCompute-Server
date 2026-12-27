@@ -1,6 +1,6 @@
-# GreenCompute Central Server (Phase 7/8)
+# GreenCompute Central Server
 
-FastAPI + PostgreSQL ingestion server for GreenCompute clients. Also serves the built admin dashboard (same-origin) when `admin-dashboard/dist` exists.
+FastAPI + PostgreSQL ingestion server for GreenCompute clients. Also serves the built admin dashboard (same-origin) from `GREENCOMPUTE_ADMIN_DIST` (default `../admin-dashboard/dist`). See the repo root [README](../README.md) and [API.md](../API.md).
 
 ## Setup
 ```powershell
@@ -23,22 +23,22 @@ cd server
 - `GREENCOMPUTE_DATABASE_URL` - PostgreSQL DSN (do not expose DB port to LAN)
 - `GREENCOMPUTE_ADMIN_API_KEY` - strong random key (admin only)
 - `GREENCOMPUTE_CORS_ORIGINS` - dev/separate-frontend origins (comma-separated). Not needed for same-origin production.
+- `GREENCOMPUTE_ADMIN_DIST` - built dashboard directory to serve same-origin; defaults to `<repo>/admin-dashboard/dist` (relative to `server/app/main.py`).
 
 ## API
-- `GET /api/health`
-- `POST /api/ingest` (device bearer token) — idempotent by `UNIQUE(device_id,record_uuid)`, returns `accepted_record_uuids`.
-- Admin (`X-API-Key`, read-only): `GET/POST /api/admin/devices`, `GET /api/admin/devices/{device_id}/range-summary?from=…&to=…`, `GET /api/admin/measurements/summary`, `GET /api/admin/measurements` (date filters; newest-first cursor `before_timestamp`+`before_id`; ascending live cursor `after_id`), `GET /api/admin/measurements/timeseries?bucket=minute|hour|day`, and `GET /api/admin/sessions` (optional device and date filters). `GET /api/admin/events` streams coalesced device-scoped measurement watermarks for incremental clients.
+See [API.md](../API.md) for the desktop sync contract and admin endpoints. Desktop app Settings → "Server base URL" points here (default `http://127.0.0.1:8000`).
 
 ## Production (recommended single-host)
+From the repo root:
 ```powershell
-cd ..\admin-dashboard
+cd admin-dashboard
 npm install
-$env:VITE_API_BASE_URL=""   # same-origin
+$env:VITE_API_BASE_URL=""
 npm run build
 cd ..\server
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
-Open `http://<server-ip>:8000/` from trusted LAN PCs. Allow only port 8000 on trusted subnet; keep PostgreSQL private.
+Open `http://<server-ip>:8000/` from trusted LAN PCs and enter `GREENCOMPUTE_ADMIN_API_KEY`. Point desktop clients' **Settings → Cloud synchronization → Server base URL** at `http://<server-ip>:8000`. Allow only port 8000 on trusted subnet; keep PostgreSQL private.
 
 ## Data contract
 - `timestamp` = client measurement time; `received_at` = server receipt time.

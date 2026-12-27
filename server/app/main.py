@@ -28,7 +28,8 @@ def health():
     return {"ok": True, "service": "greencompute-central"}
 
 
-ADMIN_DIST = Path(__file__).resolve().parents[2] / "admin-dashboard" / "dist"
+DEFAULT_ADMIN_DIST = Path(__file__).resolve().parents[2] / "admin-dashboard" / "dist"
+ADMIN_DIST = Path(settings.admin_dist).expanduser().resolve() if settings.admin_dist else DEFAULT_ADMIN_DIST.resolve()
 if ADMIN_DIST.is_dir():
     assets = ADMIN_DIST / "assets"
     if assets.is_dir():

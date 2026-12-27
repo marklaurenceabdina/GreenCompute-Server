@@ -7,6 +7,7 @@ class Settings(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 8000
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    admin_dist: str = ""
 
     model_config = SettingsConfigDict(env_prefix="GREENCOMPUTE_", env_file=".env", extra="ignore")
 

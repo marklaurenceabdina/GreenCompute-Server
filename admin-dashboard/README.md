@@ -1,14 +1,19 @@
-# GreenCompute Admin Dashboard (Phase 8)
+# GreenCompute Admin Dashboard
 
-Separate React + TypeScript dashboard for centralized GreenCompute data (FastAPI + PostgreSQL).
+React + TypeScript dashboard for centralized GreenCompute data (FastAPI + PostgreSQL). Lives alongside `../server` in this repo.
 
 ## Setup
+From the repo root:
 ```powershell
 cd admin-dashboard
 npm install
 Copy-Item .env.example .env
-# set VITE_API_BASE_URL to your FastAPI server
 npm run dev
+```
+`VITE_API_BASE_URL` defaults to `http://127.0.0.1:8000` for dev. For production, build with `$env:VITE_API_BASE_URL=""` so `../server` serves it same-origin from `admin-dashboard/dist` (configurable via `GREENCOMPUTE_ADMIN_DIST`):
+```powershell
+$env:VITE_API_BASE_URL=""
+npm run build
 ```
 
 ## Auth
