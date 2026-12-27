@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Link, Route, Routes } from "react-router-dom";
 import { AuthGate } from "./auth/AuthGate";
 import { clearApiKey, getApiKey } from "./api/client";
 import { CrumbProvider } from "./context/CrumbContext";
@@ -19,6 +19,22 @@ function readCollapsed(): boolean {
     if (raw === "false") return false;
   } catch {}
   return typeof window !== "undefined" && window.innerWidth < 800;
+}
+
+function NotFoundPage() {
+  return (
+    <div className="page">
+      <div className="card notfound-card">
+        <p className="eyebrow">404</p>
+        <h2>Page not found</h2>
+        <p className="muted">The page you requested does not exist or the link is outdated.</p>
+        <div className="row">
+          <Link className="button-link" to="/devices">Go to Devices</Link>
+          <Link className="button-link secondary" to="/">Go to Overview</Link>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 export default function App() {
@@ -46,7 +62,7 @@ export default function App() {
               <Route path="/devices" element={<DevicesPage />} />
               <Route path="/devices/:deviceId" element={<DeviceDetailPage />} />
               <Route path="/devices/:deviceId/sessions/:sessionId" element={<SessionDetailPage />} />
-              <Route path="*" element={<Navigate to="/" replace />} />
+              <Route path="*" element={<NotFoundPage />} />
             </Routes>
           </main>
         </div>

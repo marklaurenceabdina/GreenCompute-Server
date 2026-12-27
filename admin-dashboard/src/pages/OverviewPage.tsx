@@ -9,6 +9,7 @@ import { useChartColors } from "../hooks/useChartColors";
 import { ReportView } from "../components/ReportView";
 import { downloadText, filtersToSearchParams, fmtRangeLabel, parseFilters, resolveRange, toCsv } from "../lib/filters";
 import { ago, fmtDate, fmtGrams, fmtWh } from "../lib/format";
+import { useBreadcrumbs } from "../context/CrumbContext";
 
 function fmtKwh(kwh: number) { return fmtWh(kwh * 1000); }
 type Opt = { value: string; count: number };
@@ -34,6 +35,7 @@ function statusOpts(base: Device[], f: ReturnType<typeof parseFilters>): Opt[] {
 }
 
 export function OverviewPage() {
+  useBreadcrumbs([{ label: "Overview" }]);
   const chartColors = useChartColors();
   const [sp, setSp] = useSearchParams();
   const filters = useMemo(() => parseFilters(sp), [sp]);

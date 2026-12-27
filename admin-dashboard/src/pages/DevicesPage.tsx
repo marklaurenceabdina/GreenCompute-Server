@@ -6,6 +6,7 @@ import { FilterBar } from "../components/FilterBar";
 import { ReportView } from "../components/ReportView";
 import { downloadText, filtersToSearchParams, fmtRangeLabel, parseFilters, resolveRange, toCsv } from "../lib/filters";
 import { ago, fmtDate, fmtGrams, fmtWh } from "../lib/format";
+import { useBreadcrumbs } from "../context/CrumbContext";
 
 type Opt = { value: string; count: number };
 const FIELDS = { department: "department", pc_group: "pc_group", location: "location" } as const;
@@ -32,6 +33,7 @@ function statusOpts(base: Device[], f: ReturnType<typeof parseFilters>): Opt[] {
 type SortKey = "name" | "pc_group" | "department" | "status" | "latest_activity" | "energy" | "co2e" | "avg_power";
 
 export function DevicesPage() {
+  useBreadcrumbs([{ label: "Devices" }]);
   const nav = useNavigate();
   const [sp, setSp] = useSearchParams();
   const filters = useMemo(() => parseFilters(sp), [sp]);

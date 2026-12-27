@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from ..event_hub import publish_measurements_updated
 
 from ..db import SessionLocal
-from ..models import Device, Measurement
+from ..models import Device, Measurement, MonitoringSession
 from ..schemas import IngestRequest, IngestResponse
 
 router = APIRouter(prefix="/api", tags=["ingest"])
@@ -103,6 +103,44 @@ def ingest(payload: IngestRequest, authorization: str | None = Header(default=No
                 existing.add(rec.record_uuid)
             else:
                 raise
+
+    # Upsert session lifecycle records (optional; backward compatible).
+    for sess in payload.sessions:
+        row = db.execute(
+            select(MonitoringSession).where(
+                MonitoringSession.device_id == payload.device_id,
+                MonitoringSession.session_id == sess.session_id,
+            )
+        ).scalar_one_or_none()
+        incoming_updated = sess.updated_at or sess.ended_at or sess.started_at or sess.created_at
+        if incoming_updated and incoming_updated.tzinfo is None:
+            incoming_updated = incoming_updated.replace(tzinfo=timezone.utc)
+        if row is None:
+            row = MonitoringSession(
+                device_id=payload.device_id,
+                session_id=sess.session_id,
+                status=sess.status,
+                end_reason=sess.end_reason,
+                started_at=sess.started_at,
+                ended_at=sess.ended_at,
+                created_at=sess.created_at,
+                updated_at=incoming_updated,
+            )
+            db.add(row)
+        else:
+            existing_updated = row.updated_at
+            if existing_updated is not None and existing_updated.tzinfo is None:
+                existing_updated = existing_updated.replace(tzinfo=timezone.utc)
+            if incoming_updated is None or existing_updated is None or incoming_updated >= existing_updated:
+                row.status = sess.status
+                row.end_reason = sess.end_reason
+                if sess.started_at is not None:
+                    row.started_at = sess.started_at
+                if sess.ended_at is not None or sess.status in ("completed", "interrupted"):
+                    row.ended_at = sess.ended_at
+                if sess.created_at is not None and row.created_at is None:
+                    row.created_at = sess.created_at
+                row.updated_at = incoming_updated or existing_updated
 
     # Refresh device metadata from latest payload record (non-empty only; preserves existing values).
     # Guard with timestamp to avoid stale/out-of-order payloads overwriting newer metadata.

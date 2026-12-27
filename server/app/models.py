@@ -56,3 +56,22 @@ class Measurement(Base):
     raw_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     device: Mapped["Device"] = relationship(back_populates="measurements")
+
+
+class MonitoringSession(Base):
+    __tablename__ = "monitoring_sessions"
+    __table_args__ = (
+        UniqueConstraint("device_id", "session_id", name="uq_monitoring_sessions_device_session"),
+        Index("ix_monitoring_sessions_device_updated", "device_id", "updated_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    device_id: Mapped[str] = mapped_column(String(128), ForeignKey("devices.device_id"), index=True)
+    session_id: Mapped[str] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(32), default="ongoing")
+    end_reason: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

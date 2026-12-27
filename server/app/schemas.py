@@ -60,9 +60,37 @@ class MeasurementIn(BaseModel):
         return self
 
 
+class SessionIn(BaseModel):
+    session_id: str = Field(min_length=1, max_length=64)
+    status: str = Field(default="ongoing", max_length=32)
+    end_reason: Optional[str] = Field(default=None, max_length=64)
+    started_at: Optional[datetime] = None
+    ended_at: Optional[datetime] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+    @field_validator("status")
+    @classmethod
+    def validate_status(cls, value: str) -> str:
+        allowed = {"ongoing", "completed", "interrupted"}
+        if value not in allowed:
+            raise ValueError("invalid session status")
+        return value
+
+    @field_validator("started_at", "ended_at", "created_at", "updated_at")
+    @classmethod
+    def validate_optional_ts(cls, value: Optional[datetime]) -> Optional[datetime]:
+        if value is None:
+            return value
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("session timestamps must include a timezone")
+        return value
+
+
 class IngestRequest(BaseModel):
     device_id: str = Field(min_length=1, max_length=128)
     records: List[MeasurementIn] = Field(default_factory=list)
+    sessions: List[SessionIn] = Field(default_factory=list)
 
 
 class IngestResponse(BaseModel):
@@ -178,6 +206,8 @@ class SessionOut(BaseModel):
     peak_power_watts: float
     total_co2e_grams: float
     is_active: bool = False
+    status: str = "completed"
+    end_reason: Optional[str] = None
 
 
 class SessionDetailOut(SessionOut):

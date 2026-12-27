@@ -26,3 +26,22 @@ export function ago(value: string | null | undefined) {
 export function fmtDate(value: string | null | undefined) {
   return value ? new Date(value).toLocaleString() : "-";
 }
+
+export function fmtDateTime(value: string | null | undefined) {
+  if (!value) return "-";
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return "-";
+  return d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+export function fmtDateTimeFull(value: string | null | undefined) {
+  if (!value) return "-";
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return "-";
+  return d.toLocaleString([], { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
+}
+
+export function shortId(value: string, n = 8) {
+  if (!value) return "";
+  return value.length > n + 2 ? `${value.slice(0, n)}…` : value;
+}

@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from ..config import settings
 from ..db import SessionLocal
 from ..event_hub import subscribe, unsubscribe
-from ..models import Device, Measurement
+from ..models import Device, Measurement, MonitoringSession
 from ..schemas import (
     DeviceCreate, DeviceOut, DeviceRangeSummary, MeasurementOut, MeasurementPage, SessionDetailOut, SessionOut, SummaryOut, TimeseriesPoint
 )
@@ -594,6 +594,26 @@ def device_range_summary(
     )
 
 
+def _session_meta(db: Session, device_id: str, session_ids: list[str]) -> dict[str, MonitoringSession]:
+    if not session_ids:
+        return {}
+    rows = db.execute(select(MonitoringSession).where(MonitoringSession.device_id == device_id, MonitoringSession.session_id.in_(session_ids))).scalars().all()
+    return {r.session_id: r for r in rows}
+
+
+def _session_meta_map(db: Session, pairs: list[tuple[str, str]]) -> dict[tuple[str, str], MonitoringSession]:
+    if not pairs:
+        return {}
+    by_device: dict[str, list[str]] = {}
+    for device_id, session_id in pairs:
+        by_device.setdefault(device_id, []).append(session_id)
+    out: dict[tuple[str, str], MonitoringSession] = {}
+    for device_id, session_ids in by_device.items():
+        for sid, row in _session_meta(db, device_id, list(set(session_ids))).items():
+            out[(device_id, sid)] = row
+    return out
+
+
 @router.get("/sessions", response_model=list[SessionOut])
 def list_sessions(
     device_id: Optional[str] = None,
@@ -633,10 +653,13 @@ def list_sessions(
         stmt = stmt.where(where)
     rows = db.execute(stmt).all()
     active_sessions = {current_device_id: active_session_id(db, current_device_id) for current_device_id in {r.device_id for r in rows}}
+    meta = _session_meta_map(db, [(r.device_id, r.session_id) for r in rows])
     out: list[SessionOut] = []
     for r in rows:
         energy_j = float(r.total_energy_joules or 0.0)
         duration_seconds = float(r.duration_seconds or 0.0)
+        m = meta.get((r.device_id, r.session_id))
+        is_active = active_sessions.get(r.device_id) == r.session_id
         out.append(
             SessionOut(
                 session_id=r.session_id,
@@ -651,7 +674,9 @@ def list_sessions(
                 avg_power_watts=energy_j / duration_seconds if duration_seconds > 0 else 0.0,
                 peak_power_watts=float(r.peak_power_watts or 0.0),
                 total_co2e_grams=float(r.total_co2e_kg or 0.0) * 1000.0,
-                is_active=active_sessions.get(r.device_id) == r.session_id,
+                is_active=is_active,
+                status=('ongoing' if is_active else (m.status if m else 'completed')),
+                end_reason=(None if is_active else (m.end_reason if m else None)),
             )
         )
     return out
@@ -679,6 +704,8 @@ def session_detail(
     peak_w = max(r.power_watts for r in rows)
     newest = rows[0]
     oldest = rows[-1]
+    meta = db.execute(select(MonitoringSession).where(MonitoringSession.device_id == device_id, MonitoringSession.session_id == session_id)).scalar_one_or_none()
+    is_active = active_session_id(db, device_id) == session_id
     return SessionDetailOut(
         session_id=session_id,
         device_id=device_id,
@@ -692,6 +719,8 @@ def session_detail(
         avg_power_watts=avg_w,
         peak_power_watts=peak_w,
         total_co2e_grams=total_co2_g,
-        is_active=active_session_id(db, device_id) == session_id,
+        is_active=is_active,
+        status=('ongoing' if is_active else (meta.status if meta else 'completed')),
+        end_reason=(None if is_active else (meta.end_reason if meta else None)),
         measurements=[MeasurementOut.model_validate(r) for r in rows],
     )

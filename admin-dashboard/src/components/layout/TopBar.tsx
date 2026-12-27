@@ -1,10 +1,15 @@
 import { useEffect, useState } from "react";
-import { Link, useLocation } from "react-router-dom";
-import { useCrumbContext } from "../../context/CrumbContext";
+import { Link, matchPath, useLocation } from "react-router-dom";
+import { useCrumbContext, type CrumbItem } from "../../context/CrumbContext";
 
 type ThemePref = "system" | "light" | "dark";
 
-const LABELS: Record<string, string> = { devices: "Devices" };
+const KNOWN_ROUTE_PATTERNS = ["/", "/devices", "/devices/:deviceId", "/devices/:deviceId/sessions/:sessionId"];
+
+function isKnownRoute(path: string): boolean {
+  const pathname = path.split(/[?#]/, 1)[0] || "/";
+  return KNOWN_ROUTE_PATTERNS.some((pattern) => matchPath({ path: pattern, end: true }, pathname));
+}
 
 function useThemePref() {
   const [pref, setPref] = useState<ThemePref>(() => (localStorage.getItem("gc.theme") as ThemePref) || "system");
@@ -23,55 +28,50 @@ function useThemePref() {
   return { pref, setPref };
 }
 
-function shortId(value: string) {
-  return value.length > 10 ? `${value.slice(0, 8)}…` : value;
+function fallbackCrumbs(pathname: string): CrumbItem[] {
+  if (pathname === "/devices") return [{ label: "Devices" }];
+  return [{ label: "Overview" }];
+}
+
+function CrumbLabel({ label }: { label: string }) {
+  if (label) return <>{label}</>;
+  return <span className="crumb-skel" aria-label="Loading" role="status" />;
 }
 
 function Breadcrumbs() {
   const location = useLocation();
-  const { label: dynamicLabel } = useCrumbContext();
-  const parts = location.pathname.split("/").filter(Boolean);
+  const { items } = useCrumbContext();
+  const crumbs = items && items.length > 0 ? items : fallbackCrumbs(location.pathname);
 
-  type Crumb = { label: string; to: string };
-  const crumbs: Crumb[] = [];
-  if (parts.length === 0) {
-    crumbs.push({ label: "Overview", to: "/" });
-  } else {
-    let acc = "";
-    for (let i = 0; i < parts.length; i += 1) {
-      const seg = parts[i];
-      const prev = parts[i - 1];
-      acc += `/${seg}`;
-      let label = LABELS[seg] || decodeURIComponent(seg);
-      const isLast = i === parts.length - 1;
-      if (prev === "devices" && isLast) {
-        label = dynamicLabel || shortId(label);
-      } else if (prev === "devices") {
-        label = shortId(label);
-      } else if (prev === "sessions") {
-        label = `Session ${shortId(decodeURIComponent(seg))}`;
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    for (const crumb of crumbs) {
+      if (crumb.to && !isKnownRoute(crumb.to)) {
+        console.warn(`[breadcrumbs] crumb link does not match a known route: "${crumb.to}" (${crumb.label})`);
       }
-      crumbs.push({ label, to: acc });
     }
-  }
+  }, [crumbs]);
 
   return (
     <nav aria-label="Breadcrumb" className="breadcrumbs">
       <ol>
-        <li>
-          <Link to="/" className="crumb-link">Home</Link>
-        </li>
         {crumbs.map((crumb, i) => {
-          const current = i === crumbs.length - 1;
+          const current = i === crumbs.length - 1 || !crumb.to;
           return (
-            <li key={crumb.to} className="crumb-item">
-              <span className="crumb-sep" aria-hidden="true">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="m9 18 6-6-6-6" /></svg>
-              </span>
+            <li key={`${crumb.to ?? "current"}:${crumb.label}:${i}`} className="crumb-item">
+              {i > 0 && (
+                <span className="crumb-sep" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="m9 18 6-6-6-6" /></svg>
+                </span>
+              )}
               {current ? (
-                <span className="crumb-current" aria-current="page" title={crumb.label}>{crumb.label}</span>
+                <span className="crumb-current" aria-current="page" title={crumb.label || undefined}>
+                  <CrumbLabel label={crumb.label} />
+                </span>
               ) : (
-                <Link to={crumb.to} className="crumb-link" title={crumb.label}>{crumb.label}</Link>
+                <Link to={crumb.to!} className="crumb-link" title={crumb.label || undefined}>
+                  <CrumbLabel label={crumb.label} />
+                </Link>
               )}
             </li>
           );

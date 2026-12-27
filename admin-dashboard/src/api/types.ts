@@ -58,6 +58,7 @@ export type MeasurementPage = {
   items: Measurement[];
   next_before_timestamp: string | null;
   next_before_id: number | null;
+  next_after_id?: number | null;
 };
 
 export type TimeseriesPoint = {
@@ -93,6 +94,8 @@ export type SessionSummary = {
   peak_power_watts: number;
   total_co2e_grams: number;
   is_active: boolean;
+  status?: "ongoing" | "completed" | "interrupted" | string;
+  end_reason?: string | null;
 };
 
 export type SessionDetail = SessionSummary & {

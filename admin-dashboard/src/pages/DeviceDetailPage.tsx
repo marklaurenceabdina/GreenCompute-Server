@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   Area,
   AreaChart,
@@ -10,10 +10,11 @@ import {
   YAxis,
 } from "recharts";
 import { useChartColors } from "../hooks/useChartColors";
-import { useCrumbLabel } from "../context/CrumbContext";
+import { useBreadcrumbs } from "../context/CrumbContext";
 import { getDeviceRangeSummary, getDevices, getMeasurements, getSessions, getTimeseries } from "../api/endpoints";
 import { connectAdminEvents, type LiveStatus, type MeasurementsUpdatedEvent } from "../api/events";
-import type { Device, DeviceRangeSummary, Measurement, SessionSummary, TimeseriesPoint } from "../api/types";
+import type { Device, DeviceRangeSummary, Measurement, MeasurementPage, SessionSummary, TimeseriesPoint } from "../api/types";
+import { shortId } from "../lib/format";
 
 type Range = "24h" | "7d" | "30d";
 type Tab = "overview" | "sessions" | "raw";
@@ -120,10 +121,14 @@ function EnergyTooltip({ active, payload, label }: { active?: boolean; payload?:
   );
 }
 
+function csvCell(value: string | number) {
+  return `"${String(value).replace(/"/g, '""')}"`;
+}
+
 function downloadCsv(rows: Measurement[], deviceName: string) {
   const header = ["Timestamp (ISO)", "CPU package power (W)", "Estimated CO2e (g)", "CPU package energy (J)", "Interval (s)", "Emission factor (kg CO2e/kWh)"];
   const values = rows.map((row) => [row.timestamp, row.power_watts, row.carbon_emissions * 1000, row.energy_joules, row.interval_seconds, row.emission_factor]);
-  const csv = [header, ...values].map((line) => line.map((value) => `"${String(value).replace(/"/g, '""')}"`).join(",")).join("\r\n");
+  const csv = [header, ...values].map((line) => line.map(csvCell).join(",")).join("\r\n");
   const blob = new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
@@ -133,11 +138,53 @@ function downloadCsv(rows: Measurement[], deviceName: string) {
   URL.revokeObjectURL(url);
 }
 
+async function exportFullRange(
+  params: { device_id: string; limit: number; session_id?: string; from?: string; to?: string },
+  deviceName: string,
+  onProgress: (label: string | null) => void,
+) {
+  const all: Measurement[] = [];
+  let cursor: { before_timestamp: string; before_id: number } | null = null;
+  let pageNo = 0;
+  try {
+    do {
+      pageNo += 1;
+      const page: MeasurementPage = await getMeasurements({ ...params, ...(cursor ?? {}) });
+      all.push(...page.items);
+      onProgress(`Fetching page ${pageNo}… (${all.length.toLocaleString()} rows)`);
+      cursor = page.next_before_timestamp && page.next_before_id ? { before_timestamp: page.next_before_timestamp, before_id: page.next_before_id } : null;
+    } while (cursor);
+    all.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime() || a.id - b.id);
+    let cumulativeJ = 0;
+    const lines = ["Timestamp (ISO)", "Session ID", "Interval (s)", "CPU package energy (J)", "CPU package power (W)", "Estimated CO2e (mg)", "Cumulative (Wh)"];
+    for (const row of all) {
+      cumulativeJ += row.energy_joules;
+      lines.push([row.timestamp, row.session_id || "legacy", row.interval_seconds, row.energy_joules, row.power_watts, row.carbon_emissions * 1_000_000, cumulativeJ / 3600].map(csvCell).join(","));
+    }
+    const blob = new Blob(["\uFEFF", lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `${deviceName.trim().replace(/[^\w-]+/g, "-") || "device"}-full-measurements.csv`;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  } finally {
+    onProgress(null);
+  }
+}
+
+const VALID_TABS = new Set<Tab>(["overview", "sessions", "raw"]);
+
+function readTab(value: string | null): Tab {
+  return value && VALID_TABS.has(value as Tab) ? (value as Tab) : "overview";
+}
+
 export function DeviceDetailPage() {
   const { deviceId = "" } = useParams();
   const id = decodeURIComponent(deviceId);
   const chartColors = useChartColors();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [device, setDevice] = useState<Device | null>(null);
   const [latestMeasurement, setLatestMeasurement] = useState<Measurement | null>(null);
   const [summary, setSummary] = useState<DeviceRangeSummary | null>(null);
@@ -146,7 +193,14 @@ export function DeviceDetailPage() {
   const [rows, setRows] = useState<Measurement[]>([]);
   const [cursor, setCursor] = useState<Cursor>(null);
   const [range, setRange] = useState<Range>("7d");
-  const [tab, setTab] = useState<Tab>("overview");
+  const tab = readTab(searchParams.get("tab"));
+  const setTab = useCallback((next: Tab) => {
+    setSearchParams((prev) => {
+      const sp = new URLSearchParams(prev);
+      if (next === "overview") sp.delete("tab"); else sp.set("tab", next);
+      return sp;
+    }, { replace: true });
+  }, [setSearchParams]);
   const [live, setLive] = useState(true);
   const [liveStatus, setLiveStatus] = useState<LiveStatus>("disconnected");
   const [now, setNow] = useState(Date.now());
@@ -157,6 +211,10 @@ export function DeviceDetailPage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [rawError, setRawError] = useState<string | null>(null);
+  const [rawSession, setRawSession] = useState("");
+  const [rawFrom, setRawFrom] = useState("");
+  const [rawTo, setRawTo] = useState("");
+  const [rawExportProgress, setRawExportProgress] = useState<string | null>(null);
   const [copyMessage, setCopyMessage] = useState("");
   const [revision, setRevision] = useState(0);
   const [rawRevision, setRawRevision] = useState(0);
@@ -185,7 +243,12 @@ export function DeviceDetailPage() {
   activeBucket.current = bucket;
   activeTab.current = tab;
 
-  useCrumbLabel(device?.device_name);
+  const deviceLabel = device?.device_name || "";
+  useBreadcrumbs(
+    tab === "sessions"
+      ? [{ label: "Devices", to: "/devices" }, { label: deviceLabel, to: `/devices/${encodeURIComponent(id)}` }, { label: "Sessions" }]
+      : [{ label: "Devices", to: "/devices" }, { label: deviceLabel }],
+  );
   const status = deviceStatus(device, now);
   const isReporting = status === "reporting";
   const liveEnabled = live && isReporting;
@@ -413,17 +476,27 @@ export function DeviceDetailPage() {
     return () => window.clearInterval(timer);
   }, [id, live, drainMeasurements]);
 
+  const rawParams = useMemo(() => {
+    const period = dateRange(range);
+    return {
+      device_id: id,
+      limit: PAGE_SIZE,
+      from: rawFrom ? new Date(rawFrom).toISOString() : period.from,
+      to: rawTo ? new Date(rawTo).toISOString() : period.to,
+      ...(rawSession ? { session_id: rawSession } : {}),
+    };
+  }, [id, range, rawFrom, rawTo, rawSession]);
+
   useEffect(() => {
     if (tab !== "raw") return;
-    const key = `${id}:${range}`;
+    const key = `${id}:${range}:${rawSession}:${rawFrom}:${rawTo}`;
     if (rawLoadedKey.current === key && rawLoadedRevision.current === rawRevision) return;
     const currentRequest = ++rawRequestId.current;
-    const period = dateRange(range);
     setLoadingRaw(true);
     setRawError(null);
     setRows([]);
     setCursor(null);
-    void getMeasurements({ device_id: id, limit: PAGE_SIZE, ...period }).then((page) => {
+    void getMeasurements(rawParams).then((page) => {
       if (currentRequest !== rawRequestId.current) return;
       setRows((current) => {
         const merged = new Map(current.map((row) => [row.id, row]));
@@ -439,16 +512,15 @@ export function DeviceDetailPage() {
       if (currentRequest === rawRequestId.current) setLoadingRaw(false);
     });
     return () => { rawRequestId.current += 1; };
-  }, [id, range, tab, rawRevision]);
+  }, [id, range, tab, rawRevision, rawSession, rawFrom, rawTo, rawParams]);
 
   const loadMore = useCallback(async () => {
     if (!cursor || loadingMore) return;
     const currentRequest = rawRequestId.current;
-    const period = dateRange(range);
     setLoadingMore(true);
     setRawError(null);
     try {
-      const page = await getMeasurements({ device_id: id, limit: PAGE_SIZE, ...period, ...cursor });
+      const page = await getMeasurements({ ...rawParams, ...cursor });
       if (currentRequest !== rawRequestId.current) return;
       setRows((previous) => [...previous, ...page.items]);
       setCursor(page.next_before_timestamp && page.next_before_id ? { before_timestamp: page.next_before_timestamp, before_id: page.next_before_id } : null);
@@ -457,7 +529,7 @@ export function DeviceDetailPage() {
     } finally {
       if (currentRequest === rawRequestId.current) setLoadingMore(false);
     }
-  }, [cursor, id, loadingMore, range]);
+  }, [cursor, loadingMore, rawParams]);
 
   const copyDeviceId = async () => {
     try {
@@ -588,12 +660,15 @@ export function DeviceDetailPage() {
         <section className="card table-card">
           <div className="row-between table-heading"><div><h3>Session history</h3><p className="muted small">Session totals are calculated from measurements in the selected range.</p></div><label className="filter-toggle"><input type="checkbox" checked={hideShort} onChange={(event) => setHideShort(event.target.checked)} />Hide sessions under 30 s</label></div>
           <div className="table-scroll"><table className="compact-table sessions-table">
-            <thead><tr><th>Started</th><th className="numeric">Duration</th><th className="numeric">Energy (Wh)</th><th className="numeric">Average Power (W)</th><th className="numeric">Peak Power (W)</th><th className="numeric">Estimated CO₂e</th></tr></thead>
+            <thead><tr><th>Started</th><th>Status</th><th className="numeric">Duration</th><th className="numeric">Energy (Wh)</th><th className="numeric">Average Power (W)</th><th className="numeric">Peak Power (W)</th><th className="numeric">Estimated CO₂e</th></tr></thead>
             <tbody>{visibleSessions.map((session) => {
               const legacy = session.session_id === "legacy";
               const target = `/devices/${encodeURIComponent(id)}/sessions/${encodeURIComponent(session.session_id)}`;
+              const interrupted = session.status === "interrupted";
+              const statusLabel = session.is_active ? "Active" : interrupted ? "Recovered (interrupted)" : "Ended";
               return <tr key={session.session_id} className="clickable-row" onClick={() => navigate(target)} onKeyDown={(event) => { if (event.key === "Enter") navigate(target); }} tabIndex={0}>
-                <td><Link className="session-start" to={target} onClick={(event) => event.stopPropagation()}>{fmtDate(session.started_at)}</Link><div className="row-badges">{legacy && <span className="legacy-badge">Before sessions (legacy)</span>}{session.is_active && <span className="active-session-badge">Active</span>}</div></td>
+                <td><Link className="session-start" to={target} onClick={(event) => event.stopPropagation()}>{fmtDate(session.started_at)}</Link><div className="row-badges">{legacy && <span className="legacy-badge">Before sessions (legacy)</span>}</div></td>
+                <td><span className={`status-badge ${session.is_active ? "reporting" : interrupted ? "delayed" : "offline"}`} title={session.end_reason ? `End reason: ${session.end_reason}` : statusLabel}><span className={`dot ${session.is_active ? "ok" : interrupted ? "warn" : "idle"}`} aria-hidden="true" />{statusLabel}</span></td>
                 <td className="numeric">{fmtDuration(session.duration_seconds)}</td>
                 <td className="numeric">{(session.total_energy_joules / 3600).toFixed(2)}</td>
                 <td className="numeric">{session.avg_power_watts.toFixed(2)}</td>
@@ -601,7 +676,7 @@ export function DeviceDetailPage() {
                 <td className="numeric">{fmtCO2e(session.total_co2e_grams)}</td>
               </tr>;
             })}
-            {visibleSessions.length === 0 && <tr><td colSpan={6} className="empty-table">{sessions.length === 0 ? "No sessions in this reporting range." : "No sessions match the duration filter."}</td></tr>}</tbody>
+            {visibleSessions.length === 0 && <tr><td colSpan={7} className="empty-table">{sessions.length === 0 ? "No sessions in this reporting range." : "No sessions match the duration filter."}</td></tr>}</tbody>
           </table></div>
           {shownSessions.length > 10 && <button className="button-secondary show-more" onClick={() => setShowAllSessions((value) => !value)}>{showAllSessions ? "Show fewer" : `Show all (${shownSessions.length})`}</button>}
         </section>
@@ -609,15 +684,45 @@ export function DeviceDetailPage() {
 
       {tab === "raw" && (
         <section className="card table-card">
-          <div className="row-between table-heading"><div><h3>Raw measurements</h3><p className="muted small">Showing retrieved records for {periodLabel.toLowerCase()}. Export includes loaded rows only ({rows.length}).</p></div><div className="row"><button className="button-secondary" onClick={() => setRawRevision((value) => value + 1)}>Refresh data</button><button className="button-secondary" disabled={!rows.length} onClick={() => downloadCsv(rows, device?.device_name || id)}>Export loaded CSV</button></div></div>
+          <div className="row-between table-heading">
+            <div>
+              <h3>Raw measurements</h3>
+              <p className="muted small">Showing {rows.length.toLocaleString()} loaded {rows.length === 1 ? "record" : "records"}{!rawSession && !rawFrom && !rawTo && summary?.measurement_count != null ? ` of ${summary.measurement_count.toLocaleString()}` : ""}. Loaded-rows CSV exports only rows currently shown.</p>
+            </div>
+            <div className="row">
+              <button className="button-secondary" onClick={() => setRawRevision((value) => value + 1)}>Refresh data</button>
+              <button className="button-secondary" disabled={!rows.length} onClick={() => downloadCsv(rows, device?.device_name || id)}>Export loaded rows CSV</button>
+              <button className="button-secondary" disabled={!!rawExportProgress} onClick={() => void exportFullRange({ ...rawParams, limit: 500 }, device?.device_name || id, setRawExportProgress)}>{rawExportProgress ?? "Export full range CSV"}</button>
+            </div>
+          </div>
+          <div className="row raw-filters">
+            <label className="filter-field"><span className="filter-label">Session</span>
+              <select value={rawSession} onChange={(event) => setRawSession(event.target.value)}>
+                <option value="">All sessions</option>
+                {sessions.map((s) => <option key={s.session_id} value={s.session_id}>{fmtDate(s.started_at)} · {shortId(s.session_id, 8)} ({s.sample_count.toLocaleString()} samples)</option>)}
+                <option value="legacy">Legacy (before sessions)</option>
+              </select>
+            </label>
+            <label className="filter-field"><span className="filter-label">From</span><input type="datetime-local" value={rawFrom} onChange={(event) => setRawFrom(event.target.value)} /></label>
+            <label className="filter-field"><span className="filter-label">To</span><input type="datetime-local" value={rawTo} onChange={(event) => setRawTo(event.target.value)} /></label>
+            {(rawSession || rawFrom || rawTo) && <button type="button" className="button-secondary" onClick={() => { setRawSession(""); setRawFrom(""); setRawTo(""); }}>Clear filters</button>}
+          </div>
           {rawError && <div className="note error" role="alert">{rawError}</div>}
           {loadingRaw ? <div className="empty-state">Loading measurements…</div> : <div className="table-scroll"><table className="compact-table raw-table">
-            <thead><tr><th>Timestamp</th><th className="numeric">CPU Package Power (W)</th><th className="numeric">Estimated CO₂e</th></tr></thead>
+            <thead><tr><th>Timestamp</th><th>Session</th><th className="numeric">Energy (J)</th><th className="numeric">CPU Package Power (W)</th><th className="numeric">Estimated CO₂e</th></tr></thead>
             <tbody>{rows.map((row) => {
               const uploadDelay = new Date(row.received_at).getTime() - new Date(row.timestamp).getTime();
-              return <tr key={row.id}><td>{fmtDate(row.timestamp)}{uploadDelay > 60_000 && <span className="upload-delay">Received {fmtDuration(uploadDelay / 1000)} later</span>}</td><td className="numeric">{row.power_watts.toFixed(2)}</td><td className="numeric">{fmtCO2e(row.carbon_emissions * 1000)}</td></tr>;
+              const sessionId = row.session_id || "legacy";
+              const sessionTarget = `/devices/${encodeURIComponent(id)}/sessions/${encodeURIComponent(sessionId)}`;
+              return <tr key={row.id}>
+                <td>{fmtDate(row.timestamp)}{uploadDelay > 60_000 && <span className="upload-delay">Received {fmtDuration(uploadDelay / 1000)} later</span>}</td>
+                <td>{sessionId === "legacy" ? <span className="legacy-badge">Legacy</span> : <Link className="session-start" to={sessionTarget} title={sessionId}>{shortId(sessionId, 8)}</Link>}</td>
+                <td className="numeric">{row.energy_joules.toFixed(3)}</td>
+                <td className="numeric">{row.power_watts.toFixed(2)}</td>
+                <td className="numeric">{fmtCO2e(row.carbon_emissions * 1000)}</td>
+              </tr>;
             })}
-            {!rows.length && <tr><td colSpan={3} className="empty-table">No measurements in this range.</td></tr>}</tbody>
+            {!rows.length && <tr><td colSpan={5} className="empty-table">No measurements in this range.</td></tr>}</tbody>
           </table></div>}
           {cursor && <button className="button-secondary show-more" onClick={() => void loadMore()} disabled={loadingMore}>{loadingMore ? "Loading…" : "Load more"}</button>}
         </section>

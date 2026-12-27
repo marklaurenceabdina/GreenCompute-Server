@@ -1,16 +1,18 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+
+export type CrumbItem = { label: string; to?: string };
 
 type CrumbContextValue = {
-  label: string | undefined;
-  setCrumbLabel: (label: string | undefined) => void;
+  items: CrumbItem[] | null;
+  setCrumbs: (items: CrumbItem[] | null) => void;
 };
 
 const CrumbContext = createContext<CrumbContextValue | null>(null);
 
 export function CrumbProvider({ children }: { children: React.ReactNode }) {
-  const [label, setLabel] = useState<string | undefined>(undefined);
-  const setCrumbLabel = useCallback((next: string | undefined) => setLabel(next), []);
-  const value = useMemo(() => ({ label, setCrumbLabel }), [label, setCrumbLabel]);
+  const [items, setItems] = useState<CrumbItem[] | null>(null);
+  const setCrumbs = useCallback((next: CrumbItem[] | null) => setItems(next), []);
+  const value = useMemo(() => ({ items, setCrumbs }), [items, setCrumbs]);
   return <CrumbContext.Provider value={value}>{children}</CrumbContext.Provider>;
 }
 
@@ -20,10 +22,14 @@ export function useCrumbContext() {
   return ctx;
 }
 
-export function useCrumbLabel(label: string | undefined) {
-  const { setCrumbLabel } = useCrumbContext();
+export function useBreadcrumbs(items: CrumbItem[]) {
+  const { setCrumbs } = useCrumbContext();
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const key = JSON.stringify(items);
   useEffect(() => {
-    setCrumbLabel(label);
-    return () => setCrumbLabel(undefined);
-  }, [label, setCrumbLabel]);
+    setCrumbs(itemsRef.current);
+    return () => setCrumbs(null);
+  }, [key, setCrumbs]);
 }
